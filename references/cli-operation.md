@@ -20,7 +20,7 @@ Use Codex `exec --json -o "$summary_file" - < "$prompt_file"` from the task work
 
 Use AGY `--mode accept-edits` for headless implementation with the necessary command permissions. Use `--mode auto` only if that mode is available to the account. For expressly authorized full access, use `--dangerously-skip-permissions` for the implementation invocation. Resume by exact ID with `--conversation "$session_id"`.
 
-Pass a short plain prompt with `--print "$prompt"` and select `--output-format json`. For a private or long prompt, pass one JSON line on stdin using `--input-format stream-json --output-format stream-json`, without a prompt argument:
+For argument-based input, use `--print "$prompt"` with `--output-format json`. For a private or long prompt, pass one JSON line on stdin. The two stream flags select streaming input and output on their own. A bare `--print` causes an argument error in AGY 1.5.24.
 
 ```sh
 jq -cn --rawfile content "$prompt_file" '{event:"user",message:{content:$content}}' |
@@ -31,9 +31,12 @@ Apply the role's permissions to that invocation. Keep event logs outside the wor
 
 ## Review
 
-Start from a committed candidate with a clean worktree. Use `codex exec -s read-only` for initial review and explicitly select read-only again for a resumed review:
+Start from a committed candidate with a clean worktree. Set read-only and a noninteractive approval policy explicitly for both new and resumed review runs:
 
 ```sh
+codex exec -s read-only -c 'approval_policy="never"' \
+  --json -o "$summary_file" - < "$prompt_file" > "$events_file"
+
 codex exec resume -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' \
   --json -o "$summary_file" "$session_id" - < "$prompt_file" > "$events_file"
 ```
@@ -57,12 +60,13 @@ Have the reviewer cite its candidate SHA. On a correction, send the new SHA, del
 
 Use the bridge when AGY can wait on a local file but cannot run Codex in its own command environment. The trusted host terminal runs Codex once and publishes a result. AGY waits for it in one native background command. The waiting process checks only the result file and makes no model calls. Neither step changes global CLI configuration.
 
-From the skill directory, use an empty private job directory accessible to both processes. Give the trusted launcher the authorized worktree and prompt file. Pass the approved role flags after those paths. For resume, place `resume` first in the flags and include the exact session ID.
+From the skill directory, choose a fresh private job directory accessible to both processes. The launcher creates it if missing. Give the trusted launcher the authorized worktree and prompt file. Pass the approved role flags after those paths. For resume, place `resume` first in the flags and include the exact session ID.
 
 ```sh
 # Trusted host terminal
 python3 scripts/codex-job.py run "$job_dir" "$task_worktree" "$prompt_file" \
-  -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s read-only
+  -m gpt-6.2-sol -c 'model_reasoning_effort="high"' \
+  -s read-only -c 'approval_policy="never"'
 
 # AGY native background command, where skill_dir is an absolute path
 python3 "$skill_dir/scripts/codex-job.py" wait "$job_dir" --timeout 1800

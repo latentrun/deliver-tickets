@@ -1,6 +1,7 @@
 ---
 name: deliver-tickets
 description: Deliver approved development tickets with Codex and Antigravity CLI, isolated Git worktrees, targeted verification, and independent cross-model review. Invoke explicitly for one ticket or an approved batch.
+disable-model-invocation: true
 ---
 
 # Deliver tickets

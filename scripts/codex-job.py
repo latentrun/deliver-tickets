@@ -16,6 +16,7 @@ def publish(job, worktree, prompt, options):
     mode, flags = (options[:1], options[1:]) if resume else ([], options)
     command = ["codex", "exec", *mode, "--json", "-o", str(summary), *flags, "-"]
 
+    job.mkdir(mode=0o700, parents=True, exist_ok=True)
     with prompt.open("rb") as request, stdout.open("xb") as events:
         with (job / "stderr.log").open("xb") as diagnostics:
             try:
@@ -28,16 +29,18 @@ def publish(job, worktree, prompt, options):
 
     thread_id = None
     terminal = None
-    try:
-        with stdout.open(encoding="utf-8") as events:
-            for line in events:
+    with stdout.open("rb") as events:
+        for line in events:
+            try:
                 event = json.loads(line)
-                if event.get("type") == "thread.started":
-                    thread_id = event.get("thread_id")
-                elif event.get("type") in ("turn.completed", "turn.failed"):
-                    terminal = event["type"]
-    except (ValueError, AttributeError):
-        terminal = None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "thread.started":
+                thread_id = event.get("thread_id")
+            elif event.get("type") in ("turn.completed", "turn.failed"):
+                terminal = event["type"]
 
     result = {
         "status": "completed" if status == 0 and terminal == "turn.completed" else "failed",
@@ -67,7 +70,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     run = actions.add_parser("run", help="Run Codex from a trusted host terminal")
-    run.add_argument("job", type=Path, help="New private job directory")
+    run.add_argument("job", type=Path, help="Fresh private job directory, created if missing")
     run.add_argument("worktree", type=Path)
     run.add_argument("prompt", type=Path, help="Local prompt file")
     run.add_argument("codex_options", nargs=argparse.REMAINDER)

@@ -12,7 +12,7 @@ python3 -B -m unittest discover -s tests -v
 
 The eight acceptance tests use temporary Git repositories. They cover matching SHA evidence, stale review, tracked changes, untracked source hidden by Git's status configuration, ignored artifacts, unresolved P0/P1, accepted P2/P3 follow-ups, and invalid evidence. The untracked-source regression fails against the original check.
 
-The five Codex bridge tests cover result publication, nonzero exit with a retained session ID, a missing terminal event, resume argument placement, and wait timeout.
+The seven Codex bridge tests cover result publication, nonzero exit with a retained session ID, a missing terminal event, mixed event and diagnostic lines, creation of a private job directory, resume argument placement, and wait timeout.
 
 ## Live CLI and simulated workflow results
 
@@ -39,3 +39,9 @@ A resumed Codex review with `-c 'sandbox_mode="read-only"'` rejected a write pro
 AGY 1.5.23 read a prompt as a JSON user event on stdin and emitted a background completion event. When this account rejected `--mode auto`, the CLI fell back to its default mode and reported the change. Direct Codex launches still failed in the AGY environment. The cases included blocked access to local Codex configuration and a proxy connection error.
 
 The bundled bridge completed a live run with AGY in `accept-edits` mode and terminal sandboxing enabled. A trusted host process launched Codex. AGY made one background wait call, observed a system completion event, and returned the verified Codex exit code and a random marker. No second user message or model polling was needed.
+
+## Second review follow-up
+
+The Codex 0.173.0 app server discovered the repository-scoped skill with `disable-model-invocation: true` and `agents/openai.yaml` present. The generic `quick_validate.py` helper rejected the AGY frontmatter extension because its field allowlist does not include that key. The frontmatter follows the [Antigravity skill manifest documentation](https://antigravity.google/docs/build-plugins/). AGY 1.5.24 ran a synthetic skill with the same field through its explicit slash command.
+
+AGY 1.5.24 accepted a JSON user event with the two stream flags alone and rejected a bare `--print` with an argument error. A live read-only Codex bridge run started with an absent job directory and produced a terminal result and the expected marker.
