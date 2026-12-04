@@ -16,8 +16,8 @@ def git(repo, *args):
 
 def check(repo, evidence):
     head = git(repo, "rev-parse", "--verify", "HEAD")
-    if git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"):
-        raise ValueError("The worktree or index has uncommitted tracked changes.")
+    if git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("The worktree or index has uncommitted changes or untracked files.")
 
     verification = evidence["verification"]
     review = evidence["review"]

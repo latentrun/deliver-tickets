@@ -6,13 +6,13 @@ Keep this information with the ticket or in a private local record when tracker 
 
 The coordinator confirms the applicable requirements and classifies review findings. A rejected finding needs a short reason. A validated P2/P3 needs a tracker follow-up when authorized. Missing evidence, known coverage gaps, or disagreement about the approved requirements needs an explicit disposition. A passing review should cover the full candidate even when incremental re-review builds on earlier review context.
 
-Run this optional local check with Python 3 to prevent accepting results for a different commit:
+From the skill directory, run this optional local check with Python 3:
 
 ```sh
-python3 /path/to/deliver-tickets/scripts/check-acceptance.py /path/to/evidence.json --repo /path/to/task-worktree
+python3 scripts/check-acceptance.py "$evidence_file" --repo "$task_worktree"
 ```
 
-Use the full commit hash in both records. Set `verification.passed` after the coordinator verifies the required checks and `review.verdict` after independent review. Populate `review.findings` with the validated findings that remain open. Retain resolved and rejected findings and their dispositions in the human-readable record.
+Set the shell variables to absolute paths. Keep the evidence file and transient logs outside the task worktree, or in a path already ignored for local artifacts. Use the full commit hash in both records. Set `verification.passed` after the coordinator verifies the required checks and `review.verdict` after independent review. Populate `review.findings` with the validated findings that remain open. Retain resolved and rejected findings and their dispositions in the human-readable record.
 
 ```json
 {
@@ -25,7 +25,7 @@ Use the full commit hash in both records. Set `verification.passed` after the co
 }
 ```
 
-The check compares the actual HEAD to both records, checks tracked worktree changes, and blocks on validated P0/P1. It reports P2/P3 without blocking. It performs no repository or tracker writes. The coordinator still applies repository requirements and ensures the evidence came from the required checks and independent reviewer.
+The check compares the actual HEAD to both records and blocks on pending tracked changes, untracked files that Git does not ignore, and validated P0/P1 findings. It reports P2/P3 as follow-ups and reads the repository without writing to it or the tracker. The coordinator still applies repository requirements and ensures the evidence came from the required checks and independent reviewer.
 
 ## Stop and resume examples
 

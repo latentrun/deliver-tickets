@@ -1,6 +1,6 @@
 # CLI operation
 
-Use the native CLIs. Check locally available flags and model IDs when a version changes or configuration fails. The following defaults were validated with Codex CLI 0.173.0 and AGY 1.5.23. Keep model IDs and effort in the user's local role configuration instead of editing the skill for upgrades.
+Use the native CLIs. Check locally available flags and model IDs when a version changes or configuration fails. These defaults were validated with Codex CLI 0.173.0 and AGY 1.5.23.
 
 | Role | Native model selection |
 | --- | --- |
@@ -10,25 +10,67 @@ Use the native CLIs. Check locally available flags and model IDs when a version 
 
 AGY aliases above already select the effort. Supplying a conflicting `--effort` causes startup to fail.
 
-Keep one private user-level model record, outside any project, when the user wants persistent choices. Store the provider, exact model ID, and effort for each implementation and review role. Use the user's existing configuration location when they have one. On startup, state the chosen implementation and review roles once. Reuse an approved record without prompting. Confirm availability when needed using local CLI discovery, such as `agy models`, or the provider's model selector. A quota error is a pause signal rather than evidence that the configured model is obsolete.
+For persistent choices, use the user's existing shared configuration or `~/.config/deliver-tickets/roles.json` as the default. Keep the four values under `codex.implementation`, `codex.review`, `agy.implementation`, and `agy.review`. Each holds a `model` ID and an `effort`, which can be omitted for an AGY alias that already selects it. Store model settings only. State the actual model and effort once when assigning roles. Confirm availability when needed using local discovery, such as `agy models`, or the provider's model selector.
 
 ## Implement
 
 A task worktree isolates Git state. It does not confine a full-access process. Use full access only for the authorized implementation CLI, in the intended task directory and with the required credentials and tools. Keep repository changes and the local commit in that worktree. The coordinator handles external writes.
 
-Use Codex `exec --json -o <summary-file>` and the task prompt on stdin. When full access is authorized, use `-s danger-full-access` and the applicable approval policy. Resume by exact ID with `codex exec resume <id>`. Set the working directory to the original task worktree.
+Use Codex `exec --json -o "$summary_file" - < "$prompt_file"` from the task worktree. When full access is authorized, select `-s danger-full-access` for a new run. On resume, set `-c 'sandbox_mode="danger-full-access"'` when that authorization still applies. Resume by exact session ID in the original worktree.
 
-Use AGY `--print --output-format json` or `stream-json` with the approved model alias. For expressly authorized full access, use the local CLI's `--dangerously-skip-permissions` with the implementation invocation. For restricted runs, apply a session permission policy that permits the required tests and local Git commit. Resume by exact conversation ID with `--conversation <id>`. Prefer stdin for prompts containing private material when the selected CLI mode supports it.
+Use AGY `--mode accept-edits` for headless implementation with the necessary command permissions. Use `--mode auto` only if that mode is available to the account. For expressly authorized full access, use `--dangerously-skip-permissions` for the implementation invocation. Resume by exact ID with `--conversation "$session_id"`.
+
+Pass a short plain prompt with `--print "$prompt"` and select `--output-format json`. For a private or long prompt, pass one JSON line on stdin using `--input-format stream-json --output-format stream-json`, without a prompt argument:
+
+```sh
+jq -cn --rawfile content "$prompt_file" '{event:"user",message:{content:$content}}' |
+  agy --model "$model" --mode accept-edits --input-format stream-json --output-format stream-json > "$events_file"
+```
+
+Apply the role's permissions to that invocation. Keep event logs outside the worktree or in an ignored local path.
 
 ## Review
 
-Send only the fixed candidate and review evidence. Codex supports `-s read-only`. For AGY use constrained read permissions or a supplied evidence packet with tools disabled or denied. Plan mode can guide behavior and does not by itself enforce a read-only boundary. Keep write-capable connectors and remote credentials outside the review when possible. A Git status check is a useful diagnostic in addition to the permission boundary.
+Start from a committed candidate with a clean worktree. Use `codex exec -s read-only` for initial review and explicitly select read-only again for a resumed review:
+
+```sh
+codex exec resume -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' \
+  --json -o "$summary_file" "$session_id" - < "$prompt_file" > "$events_file"
+```
+
+The `exec resume` subcommand in Codex CLI 0.173.0 exposes config overrides in place of a `-s` option. Add the approved model arguments to each invocation.
+
+For AGY review, apply constrained read permissions or deliver an evidence packet with mutation tools denied. Plan mode alone gives no write guarantee. Arrange any checks requiring writes from the coordinator in a separate disposable workspace. Keep write-capable connectors and remote credentials outside review when possible.
+
+Before and after review, including resumed review, verify HEAD and run `git --no-optional-locks status --porcelain --untracked-files=normal`. Discard the verdict if HEAD changed or if the task worktree became dirty. Retain the sandbox or tool permission boundary even when the Git checks pass.
 
 Have the reviewer cite its candidate SHA. On a correction, send the new SHA, delta since last review, prior findings, and updated evidence. If the prior context is unavailable, supply the whole base-to-candidate diff.
 
-## Completion, failure, and usage
+## Completion and failure
 
 - In Codex JSONL, save the ID from `thread.started`. Use the terminal event together with the process exit status. `turn.completed` usage can be cumulative across a resumed thread. Use a single final reading per session or differences between verified cumulative readings. Keep separate sessions separate and distinguish cache hits.
 - In AGY structured output, retain the conversation ID, terminal status, and usage. In stream mode use the final result event. Check the structured status as well as the exit code. Record failure if a run ended without a usable result, even if a partial summary exists.
-- Use the calling host's event or blocking wait when it supports external jobs. AGY can resume its turn from a native background-task completion. A sandboxed AGY command may be unable to start Codex with the local user's configuration. In that case, use an authorized host-side process to supervise Codex and hand its verified terminal result back to the AGY background command. If the host cannot observe completion reliably, retain the recovery record and report the current state at the user's next invocation. An orchestrator or additional service is optional.
-- Keep provider-specific usage and actual quota observations separate. A single benchmark result does not set a promised savings rate.
+- Use the calling host's completion event or a blocking wait. When AGY can launch Codex with the current permissions, run it as a native background task and yield until the event. If the direct launch fails because the child cannot use the user's local configuration or provider connection, use the [local Codex job bridge](#local-codex-job-bridge).
+- If the host yields before the child completes, delegate the wait to a local process. Read its compact result on the next completion event. When automatic delivery of that event is unavailable, keep the same worktree and recovery record and resume on the next explicit invocation. A tool yield is a waiting state.
+
+### Local Codex job bridge
+
+Use the bridge when AGY can wait on a local file but cannot run Codex in its own command environment. The trusted host terminal runs Codex once and publishes a result. AGY waits for it in one native background command. The waiting process checks only the result file and makes no model calls. Neither step changes global CLI configuration.
+
+From the skill directory, use an empty private job directory accessible to both processes. Give the trusted launcher the authorized worktree and prompt file. Pass the approved role flags after those paths. For resume, place `resume` first in the flags and include the exact session ID.
+
+```sh
+# Trusted host terminal
+python3 scripts/codex-job.py run "$job_dir" "$task_worktree" "$prompt_file" \
+  -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s read-only
+
+# AGY native background command, where skill_dir is an absolute path
+python3 "$skill_dir/scripts/codex-job.py" wait "$job_dir" --timeout 1800
+```
+
+Choose the permission arguments for the assigned role. The helper adds Codex JSONL and output-file flags. It passes the prompt on stdin, stores `events.jsonl`, `stderr.log`, and `summary.txt` where available, and publishes one small `result.json`. Read the summary after success. On failure, read a bounded log excerpt to classify quota or another cause. On a wait timeout, check the existing job before restarting. The timeout limits the wait and leaves the worker running.
+
+## Context and usage
+
+- For Codex Sol, `-c model_auto_compact_token_limit=245000` is a starting point for a per-invocation trial on long jobs. Apply it consistently to new and resumed runs when selected. The setting is a trigger and can be crossed by an incoming result. Measure before adopting it as a persistent local preference.
+- Use a trustworthy live context reading, a compaction event, or repeated rereading of irrelevant material to judge handoff cost. Whole-session token totals from `exec --json` measure usage. Use an actual context measurement when applying any local handoff threshold. Keep provider-specific usage and observed quota separate.

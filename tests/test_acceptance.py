@@ -13,7 +13,9 @@ class AcceptanceTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.repo = Path(directory.name)
+        self.fixture = Path(directory.name)
+        self.repo = self.fixture / "repo"
+        self.repo.mkdir()
         self.git("init", "--quiet")
         self.git("config", "user.name", "Delivery Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
@@ -31,7 +33,7 @@ class AcceptanceTest(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
 
     def run_check(self):
-        evidence_file = self.repo / "evidence.json"
+        evidence_file = self.fixture / "evidence.json"
         evidence_file.write_text(json.dumps(self.evidence), encoding="utf-8")
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), str(evidence_file), "--repo", str(self.repo)],
@@ -57,6 +59,19 @@ class AcceptanceTest(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("uncommitted", result.stderr)
+
+    def test_blocks_untracked_source_even_if_git_status_hides_it_by_default(self):
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.repo / "missing.py").write_text("value = 1\n", encoding="utf-8")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("untracked files", result.stderr)
+
+    def test_allows_ignored_local_artifacts(self):
+        (self.repo / ".git" / "info" / "exclude").write_text("local.log\n", encoding="utf-8")
+        (self.repo / "local.log").write_text("test output\n", encoding="utf-8")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_blocks_both_blocking_priorities(self):
         for priority in ("P0", "P1"):
