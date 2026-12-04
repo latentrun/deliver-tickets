@@ -51,10 +51,12 @@ Have the reviewer cite its candidate SHA. On a correction, send the new SHA, del
 
 ## Completion and failure
 
+- Verify access from the actual coordinator environment. Use the first authorized read of the ticket to check the tracker client. If GitHub CLI is missing or denied, check the exact error and use an available authenticated GitHub integration within the same authorization. Record a coordinator handoff in the existing ticket record with the phase, candidate, outstanding work, and the usage boundary between sessions.
 - In Codex JSONL, save the ID from `thread.started`. Use the terminal event together with the process exit status. `turn.completed` usage can be cumulative across a resumed thread. Use a single final reading per session or differences between verified cumulative readings. Keep separate sessions separate and distinguish cache hits.
 - In AGY structured output, retain the conversation ID, terminal status, and usage. In stream mode use the final result event. Check the structured status as well as the exit code. Record failure if a run ended without a usable result, even if a partial summary exists.
 - Use the calling host's completion event or a blocking wait. When AGY can launch Codex with the current permissions, run it as a native background task and yield until the event. If the direct launch fails because the child cannot use the user's local configuration or provider connection, use the [local Codex job bridge](#local-codex-job-bridge).
-- If the host yields before the child completes, delegate the wait to a local process. Read its compact result on the next completion event. When automatic delivery of that event is unavailable, keep the same worktree and recovery record and resume on the next explicit invocation. A tool yield is a waiting state.
+- For Codex App or CLI, prefer a supported host completion event. Otherwise let a local process wait and return one result. A tool yield indicates the job is still pending. If a bounded wait returns while the job is pending, continue waiting on that job and check logs only for a reported failure, timeout, or request for input. When automatic delivery of a completion event is unavailable, keep the worktree and recovery record for explicit continuation.
+- After a change to the review launch path, model, or permissions, verify that the reviewer can return a structured result using the focused review when applicable or a small probe. Reuse a working launch path. After a failed review, keep any confirmed coverage and diagnose from the terminal status and relevant log excerpt before resending material. Resume with the missing material or corrected increment when the session is usable. If coverage cannot be recovered, send the full candidate in bounded parts.
 
 ### Local Codex job bridge
 
@@ -76,5 +78,6 @@ Choose the permission arguments for the assigned role. The helper adds Codex JSO
 
 ## Context and usage
 
-- For Codex Sol, `-c model_auto_compact_token_limit=245000` is a starting point for a per-invocation trial on long jobs. Apply it consistently to new and resumed runs when selected. The setting is a trigger and can be crossed by an incoming result. Measure before adopting it as a persistent local preference.
+- For a measured trial on a long Codex Sol job, use `-c model_auto_compact_token_limit=245000` on new and resumed runs of the measured implementation. Record the setting and observe the peak active context, cache usage, and rework before adopting it as a persistent preference. The setting is a compaction trigger and an incoming result can cross it.
 - Use a trustworthy live context reading, a compaction event, or repeated rereading of irrelevant material to judge handoff cost. Whole-session token totals from `exec --json` measure usage. Use an actual context measurement when applying any local handoff threshold. Keep provider-specific usage and observed quota separate.
+- When usage reporting is requested, separate coordinator, implementation, independent review, and failed attempts using the available provider fields. Deduplicate resumed totals and count review-driven repair rounds separately. For a coordinator session spanning tickets, record the starting and ending readings for the ticket. Mark missing values as unavailable and keep product runtime calls outside agent totals.
