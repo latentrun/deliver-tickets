@@ -1,0 +1,31 @@
+# Validation
+
+The workflow was exercised with Codex CLI 0.173.0 and Antigravity CLI 1.5.23 in independent synthetic repositories. No product repository or tracker was changed. The results describe these runs.
+
+## Reproduce the local checks
+
+From the repository root:
+
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+The acceptance tests use temporary Git repositories. They check matching SHA evidence, stale review, dirty tracked state, unresolved P0/P1, accepted P2/P3 follow-ups, failed verification or review, and malformed findings.
+
+## Live CLI and simulated workflow results
+
+| Check | Result |
+| --- | --- |
+| Codex Sol high implementation with full access | Local commit `8d2540f`, 3/3 unit tests and 5/5 independent checks |
+| AGY Neon high implementation with full access | Local commit `1b03e38`, 5/5 unit tests and 5/5 independent checks |
+| Reverse independent review in Codex read-only mode | Detected the seeded P1 on the baseline, accepted the repaired AGY commit, and verified the new tests failed on the parent code |
+| Read-only permission probes | Codex denied a harmless write in read-only mode. AGY denied the same kind of write with plan mode, sandboxing, and a session command deny rule. Neither probe created a file. |
+| Quota exhaustion and continuation | A simulated response retained the dirty worktree and exact session ID, stopped, then resumed after a simulated reset |
+| Workflow boundaries | Simulated responses stopped at the authorized last ticket, reused a P2 follow-up, filed only the new authorized P3, required review for the new SHA, and escalated after two failed repairs |
+| AGY completion event | A separate fixture verified both interactive and print modes through a local process bridge. Direct sandboxed launch of the user's Codex CLI encountered a configuration access restriction. |
+
+The seeded P1 deducted inventory for an earlier item before rejecting an order for a later shortage. The fixture specifies at most one line per SKU. The independent checks cover success, shortages at the first and later lines, a missing SKU, and an empty order.
+
+An earlier one-run comparison used the same seeded behavior. Both the original dual Codex review workflow and the author self-check workflow passed independent AGY review and all five acceptance checks, with zero rework rounds. Reported Codex input was 905,804 versus 325,244, including cache hits. AGY final review reported 40,168 versus 48,480 input plus output tokens. Both arms had extra Git bundle work because of sandboxed index writes. The figures are sample observations and do not estimate subscription quota savings.
+
+The workflow boundary checks simulated tracker actions and quota exhaustion. The permission probes cover the tested write path. They do not prove isolation for every tool or provider configuration.
