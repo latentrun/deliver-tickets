@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -31,19 +32,59 @@ class DeliverLoopTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.repo = self.root / "repo"
         self.repo.mkdir()
-        self.run_dir = self.root / "run-dir"
         self.prompt = self.root / "prompt.md"
         self.prompt.write_text("Run $deliver-tickets for TICKET-1.\n", encoding="utf-8")
+        self._run_seq = 0
 
-    def run_with_script(self, steps, *, wait=1200.0, max_wait=21600.0, job_timeout=7200.0, clock=None, flags=()):
+    def next_run_dir(self):
+        self._run_seq += 1
+        return self.root / f"run-dir-{self._run_seq}"
+
+    def write_handoff(self, name, *, result_path=None, job_status="running", status="blocked"):
+        handoff_dir = self.root / name
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        handoff_path = handoff_dir / "handoff.json"
+        record = {
+            "task": {"id": name, "requirements": ["TICKET.md"]},
+            "worktree": str(self.repo),
+            "phase": "review",
+            "status": status,
+        }
+        if result_path is not None:
+            record["pending_job"] = {
+                "status": job_status,
+                "result_path": str(result_path),
+            }
+        handoff_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        return handoff_path
+
+    def run_with_script(
+        self,
+        steps,
+        *,
+        run_dir=None,
+        wait=1200.0,
+        max_wait=21600.0,
+        job_timeout=7200.0,
+        clock=None,
+        flags=(),
+    ):
         clock = clock or FakeClock()
+        run_dir = run_dir or self.next_run_dir()
         calls = []
-        stop_path = self.run_dir / "stop.json"
+        stop_path = run_dir / "stop.json"
 
         def runner(command, cwd, prompt_text, events_path, stderr_path):
             idx = len(calls)
             self.assertLess(idx, len(steps), f"Unexpected extra attempt {idx + 1}")
-            calls.append({"command": command, "cwd": cwd, "prompt": prompt_text})
+            calls.append(
+                {
+                    "command": command,
+                    "cwd": cwd,
+                    "prompt": prompt_text,
+                    "started_at": clock.now(),
+                }
+            )
             step = steps[idx]
             events = step.get("events", [])
             with events_path.open("wb") as out:
@@ -65,7 +106,7 @@ class DeliverLoopTest(unittest.TestCase):
         result = LOOP.run_loop(
             repo=self.repo,
             prompt_file=self.prompt,
-            run_dir=self.run_dir,
+            run_dir=run_dir,
             wait_seconds=wait,
             max_wait_seconds=max_wait,
             job_wait_timeout=job_timeout,
@@ -77,16 +118,15 @@ class DeliverLoopTest(unittest.TestCase):
             job_poll_step=5.0,
             log_fn=lambda _msg: None,
         )
-        return result, calls, clock
+        return result, calls, clock, run_dir
 
-    def test_prepare_flags_translates_sandbox_and_add_dir_and_rejects_unsupported(self):
+    def test_prepare_flags_translates_compact_and_long_and_rejects_incompatible(self):
         exec_flags, resume_flags = LOOP.prepare_codex_flags(
             [
                 "--",
                 "-m",
                 "gpt-6.2-sol",
-                "-s",
-                "danger-full-access",
+                "-sdanger-full-access",
                 "--add-dir",
                 "/tmp/a",
                 "--add-dir=/tmp/b",
@@ -123,20 +163,59 @@ class DeliverLoopTest(unittest.TestCase):
             ],
         )
 
+        e2, r2 = LOOP.prepare_codex_flags(["-s=workspace-write"])
+        self.assertEqual(e2, ["-s", "workspace-write"])
+        self.assertEqual(r2, ["-c", 'sandbox_mode="workspace-write"'])
+
         for bad in (
             ["-C", "/tmp"],
+            ["-C/tmp"],
             ["--cd=/tmp"],
             ["-p", "work"],
+            ["-pwork"],
+            ["--profile=work"],
             ["--approve-for-me"],
+            ["--color", "never"],
+            ["--color=never"],
+            ["--ephemeral"],
+            ["--oss"],
+            ["--local-provider", "ollama"],
             ["--last"],
             ["--all"],
             ["--json"],
             ["-o", "out.txt"],
+            ["-oout.txt"],
+            ["--output-last-message=out.txt"],
+            ["-h"],
+            ["-V"],
             ["resume", "abc"],
+            ["-"],
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     LOOP.prepare_codex_flags(bad)
+
+    def test_reusing_existing_run_dir_fails_without_modifying_files_or_mode(self):
+        existing = self.root / "existing-run"
+        os.mkdir(existing, 0o750)
+        os.chmod(existing, 0o750)
+        state_file = existing / "state.json"
+        stop_file = existing / "stop.json"
+        prompt_file = existing / "prompt.txt"
+        orig_state = '{"status": "human_decision"}\n'
+        orig_stop = '{"outcome": "human_decision", "summary": "Keep me"}\n'
+        orig_prompt = "Original prompt\n"
+        state_file.write_text(orig_state, encoding="utf-8")
+        stop_file.write_text(orig_stop, encoding="utf-8")
+        prompt_file.write_text(orig_prompt, encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            self.run_with_script([], run_dir=existing)
+
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(state_file.read_text(encoding="utf-8"), orig_state)
+        self.assertEqual(stop_file.read_text(encoding="utf-8"), orig_stop)
+        self.assertEqual(prompt_file.read_text(encoding="utf-8"), orig_prompt)
 
     def test_counterexample_done_with_nonzero_exit_or_missing_terminal_fails(self):
         for name, step in (
@@ -158,13 +237,12 @@ class DeliverLoopTest(unittest.TestCase):
             ),
         ):
             with self.subTest(case=name):
-                result, calls, _ = self.run_with_script([step])
+                result, calls, _, _ = self.run_with_script([step])
                 self.assertEqual(result["exit_code"], 1)
                 self.assertEqual(len(calls), 1)
 
     def test_counterexample_429_in_summary_or_assistant_text_never_retries(self):
-        # Case A: cli_ok without stop.json, summary mentions 429 Too Many Requests
-        result_a, calls_a, clock_a = self.run_with_script(
+        result_a, calls_a, clock_a, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -184,8 +262,7 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(len(calls_a), 1)
         self.assertEqual(clock_a.sleeps, [])
 
-        # Case B: !cli_ok, item output mentions 429, but CLI failure event has no quota error
-        result_b, calls_b, clock_b = self.run_with_script(
+        result_b, calls_b, clock_b, _ = self.run_with_script(
             [
                 {
                     "exit_code": 1,
@@ -206,7 +283,7 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(clock_b.sleeps, [])
 
     def test_counterexample_first_attempt_failure_without_session_id_stops_immediately(self):
-        result, calls, clock = self.run_with_script(
+        result, calls, clock, _ = self.run_with_script(
             [
                 {
                     "exit_code": 1,
@@ -220,8 +297,44 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(clock.sleeps, [])
 
+    def test_counterexample_mid_turn_503_then_progress_then_empty_turn_failed_stops(self):
+        result, calls, clock, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 1,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-order"},
+                        {"type": "error", "message": "503 Service Unavailable"},
+                        {"type": "item.completed", "item": {"type": "agent_message", "text": "continued"}},
+                        {"type": "turn.failed"},
+                    ],
+                    "stderr": "503 Service Unavailable\nError: unknown internal fault\n",
+                }
+            ]
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+    def test_stderr_fallback_uses_only_final_error_block_not_earlier_503(self):
+        result, calls, clock, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 1,
+                    "events": [{"type": "thread.started", "thread_id": "sid-stderr"}],
+                    "stderr": (
+                        "2026-12-05T06:00:00Z WARN transient 503 Service Unavailable\n"
+                        "Error: unexpected internal failure\n"
+                    ),
+                }
+            ]
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
     def test_counterexample_mid_turn_503_followed_by_session_invalid_stops_immediately(self):
-        result, calls, clock = self.run_with_script(
+        result, calls, clock, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -252,7 +365,7 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(sum(clock.sleeps), 60.0)
 
     def test_real_stderr_no_rollout_found_stops_without_retrying(self):
-        result, calls, _ = self.run_with_script(
+        result, calls, _, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -274,21 +387,96 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 1)
         self.assertEqual(len(calls), 2)
 
-    def test_counterexample_wait_job_preserves_session_and_resumes_when_result_appears(self):
-        job_result = self.root / "job-1" / "result.json"
-        job_result.parent.mkdir()
-        clock = FakeClock()
+    def test_resume_mismatched_session_id_stops_immediately(self):
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-A"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {"outcome": "quota_wait", "summary": "Paused on quota"},
+                },
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-B"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {"outcome": "done", "summary": "Wrong thread"},
+                },
+            ],
+            wait=60.0,
+            max_wait=600.0,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["session_id"], "sid-A")
 
+    def test_wait_job_verifies_handoff_pending_job_and_rejects_stale_result(self):
+        old_result = self.root / "old-job" / "result.json"
+        old_result.parent.mkdir()
+        old_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+        new_result = self.root / "new-job" / "result.json"
+        handoff = self.write_handoff("TICKET-2", result_path=new_result)
+
+        # Case 1: stop.json points to stale old_result while handoff points to new_result -> stop!
+        result_mismatch, calls_mismatch, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-stale"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(old_result),
+                        "summary": "Pointing at stale result",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(result_mismatch["exit_code"], 1)
+        self.assertEqual(len(calls_mismatch), 1)
+        self.assertIn("does not match", result_mismatch["reason"])
+
+        # Case 2: stop.json omits handoff -> stop!
+        result_no_handoff, calls_no_handoff, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-no-h"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "result_path": str(new_result),
+                        "summary": "Missing handoff",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(result_no_handoff["exit_code"], 1)
+        self.assertEqual(len(calls_no_handoff), 1)
+
+        # Case 3: matching pending_job waits for new_result (ignoring old_result) and resumes!
+        clock = FakeClock()
         orig_sleep = clock.sleep
 
-        def sleep_and_publish(seconds):
+        def publish_new(seconds):
             orig_sleep(seconds)
-            if not job_result.exists() and len(clock.sleeps) >= 2:
-                job_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+            if not new_result.exists() and len(clock.sleeps) >= 2:
+                new_result.parent.mkdir(parents=True, exist_ok=True)
+                new_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
 
-        clock.sleep = sleep_and_publish
+        clock.sleep = publish_new
 
-        result, calls, _ = self.run_with_script(
+        result_ok, calls_ok, _, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -298,28 +486,123 @@ class DeliverLoopTest(unittest.TestCase):
                     ],
                     "stop": {
                         "outcome": "wait_job",
-                        "result_path": str(job_result),
+                        "handoff": str(handoff),
+                        "result_path": str(new_result),
                         "summary": "Worker still running",
                     },
                 },
                 {
                     "exit_code": 0,
                     "events": [{"type": "turn.completed"}],
-                    "stop": {"outcome": "done", "summary": "Read job result and accepted"},
+                    "stop": {"outcome": "done", "summary": "Read new job result"},
                 },
             ],
             clock=clock,
             job_timeout=60.0,
         )
+        self.assertEqual(result_ok["exit_code"], 0)
+        self.assertEqual(len(calls_ok), 2)
+        self.assertIn(str(new_result), calls_ok[1]["prompt"])
+
+    def test_wait_job_retains_result_path_prompt_across_503_retry(self):
+        job_result = self.root / "job-retry" / "result.json"
+        job_result.parent.mkdir()
+        job_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+        handoff = self.write_handoff("TICKET-RETRY", result_path=job_result)
+
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-jr"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(job_result),
+                        "summary": "Waiting for job",
+                    },
+                },
+                {
+                    "exit_code": 1,
+                    "events": [
+                        {"type": "turn.failed", "error": {"message": "503 Service Unavailable"}},
+                    ],
+                },
+                {
+                    "exit_code": 0,
+                    "events": [{"type": "turn.completed"}],
+                    "stop": {"outcome": "done", "summary": "Read job result after 503 retry"},
+                },
+            ]
+        )
         self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["command"][:3], ["codex", "exec", "resume"])
-        self.assertIn("sid-job", calls[1]["command"])
+        self.assertEqual(len(calls), 3)
         self.assertIn(str(job_result), calls[1]["prompt"])
+        self.assertIn(str(job_result), calls[2]["prompt"])
+
+    def test_wait_job_preserves_quota_budget_and_never_launches_after_deadline(self):
+        # Reproduce exact P1 sequence: quota_wait -> wait_job -> quota_wait.
+        # Start t=1000, max_wait=25 -> original budget_deadline = 1025.
+        # Attempt 1 (t=1000): quota_wait -> sleep 10 -> t=1010
+        # Attempt 2 (t=1010): wait_job -> result appears at t=1016 -> resume at t=1016
+        # Attempt 3 (t=1016): quota_wait -> next sleep 10 would land at 1026 >= 1025 -> exit 3!
+        job_result = self.root / "job-budget" / "result.json"
+        job_result.parent.mkdir()
+        handoff = self.write_handoff("TICKET-BUDGET", result_path=job_result)
+
+        clock = FakeClock(start=1000.0)
+        orig_sleep = clock.sleep
+
+        def sleep_and_publish(seconds):
+            orig_sleep(seconds)
+            if clock.now() >= 1015.0 and not job_result.exists():
+                job_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+        clock.sleep = sleep_and_publish
+
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-budget"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {"outcome": "quota_wait", "summary": "First quota hit"},
+                },
+                {
+                    "exit_code": 0,
+                    "events": [{"type": "turn.completed"}],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(job_result),
+                        "summary": "Waiting for worker",
+                    },
+                },
+                {
+                    "exit_code": 0,
+                    "events": [{"type": "turn.completed"}],
+                    "stop": {"outcome": "quota_wait", "summary": "Second quota hit"},
+                },
+            ],
+            wait=10.0,
+            max_wait=25.0,
+            job_timeout=60.0,
+            clock=clock,
+        )
+        self.assertEqual(result["exit_code"], 3)
+        self.assertEqual(len(calls), 3)
+        launches_after_deadline = [c for c in calls if c["started_at"] >= 1025.0]
+        self.assertEqual(launches_after_deadline, [])
 
     def test_wait_job_timeout_stops_without_spawning_duplicate_worker(self):
         missing = self.root / "job-timeout" / "result.json"
-        result, calls, clock = self.run_with_script(
+        handoff = self.write_handoff("TICKET-TIMEOUT", result_path=missing)
+        result, calls, clock, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -329,6 +612,7 @@ class DeliverLoopTest(unittest.TestCase):
                     ],
                     "stop": {
                         "outcome": "wait_job",
+                        "handoff": str(handoff),
                         "result_path": str(missing),
                         "summary": "Worker running",
                     },
@@ -342,7 +626,7 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(sum(clock.sleeps), 15.0)
 
     def test_human_decision_stops_unconditionally_with_exit_2(self):
-        result, calls, _ = self.run_with_script(
+        result, calls, _, _ = self.run_with_script(
             [
                 {
                     "exit_code": 1,
@@ -354,13 +638,32 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 2)
         self.assertEqual(len(calls), 1)
 
+    def test_four_consecutive_503s_backoff_30_60_120_and_stop_on_fourth(self):
+        steps = [
+            {
+                "exit_code": 1,
+                "events": [
+                    {"type": "thread.started", "thread_id": "sid-503"},
+                    {"type": "turn.failed", "error": {"message": "503 Service Unavailable"}},
+                ],
+            }
+        ] + [
+            {
+                "exit_code": 1,
+                "events": [
+                    {"type": "turn.failed", "error": {"message": "503 Service Unavailable"}},
+                ],
+            }
+            for _ in range(3)
+        ]
+        result, calls, clock, _ = self.run_with_script(steps)
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(len(calls), 4)
+        # 30s + 60s + 120s = 210s (in 30s wall-clock poll steps)
+        self.assertEqual(sum(clock.sleeps), 210.0)
+
     def test_budget_blocks_503_overshoot_and_resets_transient_streak_on_quota(self):
-        # max_wait = 130s, wait = 40s.
-        # t=1000: quota (deadline=1130) -> sleep 40 -> t=1040
-        # t=1040: 503 #1 (streak=1, delay=30, 1070 < 1130) -> sleep 30 -> t=1070
-        # t=1070: quota (clears streak to 0, keeps deadline=1130, 1110 < 1130) -> sleep 40 -> t=1110
-        # t=1110: 503 #2 (streak=1, delay=30, 1140 >= 1130) -> blocked BEFORE sleep -> exit 3!
-        result, calls, clock = self.run_with_script(
+        result, calls, clock, _ = self.run_with_script(
             [
                 {
                     "exit_code": 1,
@@ -396,7 +699,6 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertLess(clock.now(), 1130.0)
 
     def test_quota_clears_transient_streak_so_four_separated_503s_do_not_hard_fail(self):
-        # 4 non-consecutive 503s separated by explicit quota hits should NOT trip the 3-consecutive limit.
         steps = [
             {
                 "exit_code": 1,
@@ -426,7 +728,7 @@ class DeliverLoopTest(unittest.TestCase):
                 "stop": {"outcome": "done", "summary": "Recovered and finished"},
             }
         )
-        result, calls, _ = self.run_with_script(steps, wait=60.0, max_wait=3600.0)
+        result, calls, _, _ = self.run_with_script(steps, wait=60.0, max_wait=3600.0)
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(len(calls), len(steps))
 
@@ -435,12 +737,11 @@ class DeliverLoopTest(unittest.TestCase):
         orig_sleep = clock.sleep
 
         def sleep_with_lid_close_jump(seconds):
-            # Simulate macOS sleeping an extra 500s during the wait so wake time >= deadline
             orig_sleep(seconds + 500.0)
 
         clock.sleep = sleep_with_lid_close_jump
 
-        result, calls, _ = self.run_with_script(
+        result, calls, _, _ = self.run_with_script(
             [
                 {
                     "exit_code": 1,
@@ -458,7 +759,7 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_quota_recovery_preserves_session_and_archives_stale_stop_json(self):
-        result, calls, clock = self.run_with_script(
+        result, calls, clock, run_dir = self.run_with_script(
             [
                 {
                     "exit_code": 0,
@@ -485,10 +786,10 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertIn("-s", calls[0]["command"])
         self.assertIn('sandbox_mode="danger-full-access"', calls[1]["command"])
         self.assertEqual(sum(clock.sleeps), 120.0)
-        self.assertTrue((self.run_dir / "attempts" / "001-stop.json").is_file())
-        self.assertTrue((self.run_dir / "attempts" / "002-stop.json").is_file())
-        self.assertFalse((self.run_dir / "stop.json").exists())
-        self.assertEqual(self.run_dir.stat().st_mode & 0o077, 0)
+        self.assertTrue((run_dir / "attempts" / "001-stop.json").is_file())
+        self.assertTrue((run_dir / "attempts" / "002-stop.json").is_file())
+        self.assertFalse((run_dir / "stop.json").exists())
+        self.assertEqual(run_dir.stat().st_mode & 0o077, 0)
 
 
 if __name__ == "__main__":

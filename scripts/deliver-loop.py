@@ -14,7 +14,6 @@ import time
 
 VALID_OUTCOMES = ("done", "human_decision", "quota_wait", "wait_job")
 TRANSIENT_BACKOFFS = (30.0, 60.0, 120.0)
-STDERR_TAIL_LINES = 40
 STDERR_TAIL_BYTES = 8192
 
 HARD_ERROR_PATTERNS = (
@@ -51,16 +50,36 @@ TRANSIENT_PATTERNS = (
     "stream disconnected",
 )
 
-OWNED_FLAGS = {"--json", "-o", "--output-last-message"}
-RESUME_UNSUPPORTED_FLAGS = {
-    "-C",
+OWNED_LONG_FLAGS = {"--json", "--output-last-message", "--help", "--version"}
+OWNED_SHORT_FLAGS = {"-o", "-h", "-V"}
+RESUME_UNSUPPORTED_LONG_FLAGS = {
     "--cd",
-    "-p",
     "--profile",
     "--approve-for-me",
+    "--color",
+    "--ephemeral",
+    "--oss",
+    "--local-provider",
     "--last",
     "--all",
 }
+RESUME_UNSUPPORTED_SHORT_FLAGS = {"-C", "-p"}
+
+PROGRESS_EVENT_TYPES = {
+    "turn.started",
+    "turn.completed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+}
+
+STDERR_NOISE_SUBSTRINGS = (
+    "codex_mcp_startup:",
+    "rmcp::transport::worker:",
+    "codex_api::endpoint::responses_websocket:",
+)
+
+COMPLETED_JOB_STATUSES = {"done", "completed", "failed", "cancelled", "canceled"}
 
 
 def parse_duration(spec):
@@ -90,40 +109,73 @@ def prepare_codex_flags(raw_flags):
         if token == "-":
             raise ValueError("Do not pass '-' stdin sentinel; deliver-loop manages stdin.")
 
-        flag_name, has_eq, eq_val = token.partition("=")
-        if flag_name in OWNED_FLAGS:
-            raise ValueError(f"Flag {flag_name} is managed by deliver-loop.")
-        if flag_name in RESUME_UNSUPPORTED_FLAGS:
-            hint = " Use --repo instead." if flag_name in ("-C", "--cd") else ""
-            raise ValueError(
-                f"Flag {flag_name} is not supported by 'codex exec resume'.{hint}"
-            )
-
-        if flag_name in ("-s", "--sandbox"):
-            if has_eq:
-                mode = eq_val
-                idx += 1
-            else:
-                if idx + 1 >= len(flags):
-                    raise ValueError(f"Flag {flag_name} requires a value.")
-                mode = flags[idx + 1]
-                idx += 2
-            exec_flags.extend(["-s", mode])
-            resume_flags.extend(["-c", f"sandbox_mode={json.dumps(mode)}"])
+        if token.startswith("--"):
+            flag_name, has_eq, eq_val = token.partition("=")
+            if flag_name in OWNED_LONG_FLAGS:
+                raise ValueError(f"Flag {flag_name} is managed by deliver-loop.")
+            if flag_name in RESUME_UNSUPPORTED_LONG_FLAGS:
+                hint = " Use --repo instead." if flag_name == "--cd" else ""
+                if flag_name == "--ephemeral":
+                    hint = " Persistent sessions are required for resume."
+                raise ValueError(
+                    f"Flag {flag_name} is not compatible with 'codex exec resume'.{hint}"
+                )
+            if flag_name == "--sandbox":
+                if has_eq:
+                    mode = eq_val
+                    idx += 1
+                else:
+                    if idx + 1 >= len(flags):
+                        raise ValueError("Flag --sandbox requires a value.")
+                    mode = flags[idx + 1]
+                    idx += 2
+                if not mode.strip():
+                    raise ValueError("Flag --sandbox requires a non-empty value.")
+                exec_flags.extend(["-s", mode])
+                resume_flags.extend(["-c", f"sandbox_mode={json.dumps(mode)}"])
+                continue
+            if flag_name == "--add-dir":
+                if has_eq:
+                    directory = eq_val
+                    idx += 1
+                else:
+                    if idx + 1 >= len(flags):
+                        raise ValueError("Flag --add-dir requires a directory path.")
+                    directory = flags[idx + 1]
+                    idx += 2
+                if not directory.strip():
+                    raise ValueError("Flag --add-dir requires a non-empty directory path.")
+                exec_flags.extend(["--add-dir", directory])
+                add_dirs.append(directory)
+                continue
+            exec_flags.append(token)
+            resume_flags.append(token)
+            idx += 1
             continue
 
-        if flag_name == "--add-dir":
-            if has_eq:
-                directory = eq_val
-                idx += 1
-            else:
-                if idx + 1 >= len(flags):
-                    raise ValueError("Flag --add-dir requires a directory path.")
-                directory = flags[idx + 1]
-                idx += 2
-            exec_flags.extend(["--add-dir", directory])
-            add_dirs.append(directory)
-            continue
+        if token.startswith("-") and len(token) >= 2:
+            short = token[:2]
+            if short in OWNED_SHORT_FLAGS:
+                raise ValueError(f"Flag {short} is managed by deliver-loop.")
+            if short in RESUME_UNSUPPORTED_SHORT_FLAGS:
+                hint = " Use --repo instead." if short == "-C" else ""
+                raise ValueError(
+                    f"Flag {short} is not compatible with 'codex exec resume'.{hint}"
+                )
+            if short == "-s":
+                if len(token) > 2:
+                    mode = token[3:] if token[2] == "=" else token[2:]
+                    idx += 1
+                else:
+                    if idx + 1 >= len(flags):
+                        raise ValueError("Flag -s requires a value.")
+                    mode = flags[idx + 1]
+                    idx += 2
+                if not mode.strip():
+                    raise ValueError("Flag -s requires a non-empty value.")
+                exec_flags.extend(["-s", mode])
+                resume_flags.extend(["-c", f"sandbox_mode={json.dumps(mode)}"])
+                continue
 
         exec_flags.append(token)
         resume_flags.append(token)
@@ -143,14 +195,15 @@ def build_initial_prompt(base_prompt, stop_path):
         "(write a sibling .tmp file and rename it) with keys:\n"
         '  {"outcome": "done" | "human_decision" | "quota_wait" | "wait_job",\n'
         '   "provider": "codex" | "agy" | null,\n'
-        '   "handoff": "/abs/path/to/handoff.json or null",\n'
+        '   "handoff": "/abs/path/to/handoff.json (required for wait_job)",\n'
         '   "result_path": "/abs/path/to/exclusive/result.json (required only for wait_job)",\n'
         '   "summary": "one short sentence"}\n'
         "- Use 'done' only when all authorized tickets are complete and verified.\n"
         "- Use 'human_decision' for 2-round unresolved blockers, spec changes, or missing authorization.\n"
         "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json.\n"
-        "- Use 'wait_job' ONLY when a detached job with a result publisher is still running and its "
-        "exclusive result_path is recorded in handoff.json.\n"
+        "- Use 'wait_job' ONLY when a detached job with a result publisher is still running AND its "
+        "exclusive result_path is recorded under handoff.json's pending_job "
+        '({"status": "running", "result_path": "..."}).\n'
     )
     return base_prompt.rstrip() + contract
 
@@ -188,14 +241,13 @@ def _format_error_field(value):
 def parse_events(events_path):
     thread_id = None
     terminal_event = None
-    last_turn_failed_text = ""
-    last_error_event_text = ""
+    pending_error_text = ""
+    final_failure_diag = ""
     if not events_path.is_file():
         return {
             "thread_id": None,
             "terminal_event": None,
-            "last_turn_failed_text": "",
-            "last_error_event_text": "",
+            "failure_diag": "",
         }
     with events_path.open("rb") as handle:
         for raw in handle:
@@ -210,41 +262,54 @@ def parse_events(events_path):
                 tid = event.get("thread_id")
                 if isinstance(tid, str) and tid.strip():
                     thread_id = tid.strip()
-            elif etype == "turn.completed":
-                terminal_event = "turn.completed"
-            elif etype == "turn.failed":
-                terminal_event = "turn.failed"
-                text = _format_error_field(event.get("error") or event.get("message"))
-                if text:
-                    last_turn_failed_text = text
+            elif etype in PROGRESS_EVENT_TYPES:
+                pending_error_text = ""
+                if etype == "turn.completed":
+                    terminal_event = "turn.completed"
+                    final_failure_diag = ""
             elif etype == "error":
                 text = _format_error_field(event.get("error") or event.get("message"))
                 if text:
-                    last_error_event_text = text
+                    pending_error_text = text
+            elif etype == "turn.failed":
+                terminal_event = "turn.failed"
+                text = _format_error_field(event.get("error") or event.get("message"))
+                final_failure_diag = text if text else pending_error_text
+                pending_error_text = ""
+
+    failure_diag = final_failure_diag if terminal_event == "turn.failed" else pending_error_text
     return {
         "thread_id": thread_id,
         "terminal_event": terminal_event,
-        "last_turn_failed_text": last_turn_failed_text,
-        "last_error_event_text": last_error_event_text,
+        "failure_diag": failure_diag,
     }
 
 
-def read_stderr_tail(stderr_path):
+def read_final_stderr_diagnostic(stderr_path):
     if not stderr_path.is_file():
         return ""
     data = stderr_path.read_bytes()
     if len(data) > STDERR_TAIL_BYTES:
         data = data[-STDERR_TAIL_BYTES:]
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return "\n".join(lines[-STDERR_TAIL_LINES:])
+    lines = [
+        line.strip()
+        for line in data.decode("utf-8", errors="replace").splitlines()
+        if line.strip() and not any(noise in line for noise in STDERR_NOISE_SUBSTRINGS)
+    ]
+    if not lines:
+        return ""
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].lower().startswith("error:"):
+            return "\n".join(lines[idx:])
+    return lines[-1]
 
 
 def select_failure_diagnostics(parsed, stderr_path):
-    if parsed["last_turn_failed_text"]:
-        return parsed["last_turn_failed_text"]
-    if parsed["last_error_event_text"]:
-        return parsed["last_error_event_text"]
-    return read_stderr_tail(stderr_path)
+    if parsed["failure_diag"]:
+        return parsed["failure_diag"]
+    if parsed["terminal_event"] == "turn.failed":
+        return ""
+    return read_final_stderr_diagnostic(stderr_path)
 
 
 def classify_failure(diag_text):
@@ -279,12 +344,48 @@ def read_stop_signal(stop_path):
     if not isinstance(summary, str) or not summary.strip():
         return None, "stop.json requires a non-empty summary"
     if outcome == "wait_job":
+        handoff = data.get("handoff")
+        if not isinstance(handoff, str) or not handoff.strip():
+            return None, "wait_job requires handoff path"
+        if not Path(handoff).is_absolute():
+            return None, f"wait_job handoff must be absolute: {handoff!r}"
         result_path = data.get("result_path")
         if not isinstance(result_path, str) or not result_path.strip():
             return None, "wait_job requires result_path"
         if not Path(result_path).is_absolute():
             return None, f"wait_job result_path must be absolute: {result_path!r}"
     return data, None
+
+
+def verify_pending_job_in_handoff(handoff_path, result_path):
+    if not handoff_path.is_file():
+        return f"wait_job handoff file not found: {handoff_path}"
+    try:
+        record = json.loads(handoff_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return f"cannot read handoff.json for wait_job: {error}"
+    if not isinstance(record, dict):
+        return "handoff.json must be a JSON object"
+    if record.get("status") == "done":
+        return "handoff.json status is already done; refusing wait_job"
+    pending_job = record.get("pending_job")
+    if not isinstance(pending_job, dict):
+        return "handoff.json is missing a pending_job object for wait_job"
+    job_status = pending_job.get("status")
+    if isinstance(job_status, str) and job_status.strip().lower() in COMPLETED_JOB_STATUSES:
+        return f"handoff.json pending_job is no longer pending (status={job_status!r})"
+    recorded_raw = pending_job.get("result_path")
+    if not isinstance(recorded_raw, str) or not recorded_raw.strip():
+        return "handoff.json pending_job is missing result_path"
+    recorded = Path(recorded_raw)
+    if not recorded.is_absolute():
+        recorded = handoff_path.parent / recorded
+    if recorded.resolve() != result_path.resolve():
+        return (
+            f"wait_job result_path {result_path} does not match "
+            f"handoff.json pending_job.result_path {recorded}"
+        )
+    return None
 
 
 def write_json_atomic(path, payload):
@@ -311,14 +412,26 @@ def sleep_within_budget(seconds, *, budget_deadline, now_fn, sleep_fn, poll_step
     return True
 
 
-def wait_for_result_file(result_path, timeout, *, now_fn, sleep_fn, poll_step):
-    deadline = now_fn() + timeout
+def wait_for_result_file(
+    result_path, timeout, *, budget_deadline, now_fn, sleep_fn, poll_step
+):
+    job_deadline = now_fn() + timeout
     while True:
+        current = now_fn()
+        if budget_deadline is not None and current >= budget_deadline:
+            return "budget_exhausted"
         if result_path.is_file():
-            return True
-        remaining = deadline - now_fn()
+            return "ready"
+        wait_end = (
+            min(job_deadline, budget_deadline)
+            if budget_deadline is not None
+            else job_deadline
+        )
+        remaining = wait_end - current
         if remaining <= 0:
-            return False
+            if budget_deadline is not None and current >= budget_deadline:
+                return "budget_exhausted"
+            return "timeout"
         sleep_fn(min(poll_step, remaining))
 
 
@@ -363,10 +476,17 @@ def run_loop(
     exec_flags, resume_flags = prepare_codex_flags(raw_codex_flags)
     base_prompt = prompt_file.read_text(encoding="utf-8")
 
-    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Exclusively create a fresh run_dir before any chmod, write, or unlink.
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(run_dir, 0o700)
+    except FileExistsError:
+        raise ValueError(
+            f"Run directory already exists: {run_dir}. Pass a fresh --run-dir."
+        )
     os.chmod(run_dir, 0o700)
     attempts_dir = run_dir / "attempts"
-    attempts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.mkdir(attempts_dir, 0o700)
 
     stop_path = run_dir / "stop.json"
     state_path = run_dir / "state.json"
@@ -384,6 +504,7 @@ def run_loop(
     first_quota_at = None
     budget_deadline = None
     consecutive_transient = 0
+    pending_result_path = None
     next_prompt = initial_prompt
     last_outcome = None
     last_handoff = None
@@ -465,13 +586,25 @@ def run_loop(
         )
         proc_rc = runner(command, repo, next_prompt, events_path, stderr_path)
         parsed = parse_events(events_path)
-        if parsed["thread_id"]:
-            session_id = parsed["thread_id"]
-        cli_ok = proc_rc == 0 and parsed["terminal_event"] == "turn.completed"
 
         stop, stop_err = read_stop_signal(stop_path)
         if stop_path.is_file():
             stop_path.rename(attempts_dir / f"{prefix}-stop.json")
+
+        if parsed["thread_id"]:
+            if session_id is None:
+                session_id = parsed["thread_id"]
+            elif parsed["thread_id"] != session_id:
+                return finish(
+                    1,
+                    "failed",
+                    f"Resume returned mismatched session_id {parsed['thread_id']!r} "
+                    f"(expected {session_id!r}). See {events_path}",
+                )
+
+        cli_ok = proc_rc == 0 and parsed["terminal_event"] == "turn.completed"
+        if cli_ok:
+            pending_result_path = None
 
         if stop is not None:
             last_outcome = stop["outcome"]
@@ -502,26 +635,33 @@ def run_loop(
                     f"Cannot continue '{stop['outcome']}' without a captured session_id.",
                 )
             if stop["outcome"] == "wait_job":
-                first_quota_at = None
-                budget_deadline = None
-                consecutive_transient = 0
+                handoff_path = Path(stop["handoff"])
                 target_file = Path(stop["result_path"])
+                verify_err = verify_pending_job_in_handoff(handoff_path, target_file)
+                if verify_err is not None:
+                    return finish(1, "failed", verify_err)
+                # Preserve active budget_deadline; only clear consecutive transient streak.
+                consecutive_transient = 0
                 persist("waiting_job", reason=stop["summary"])
                 log(f"waiting locally for job result: {target_file}")
-                ready = wait_for_result_file(
+                wait_status = wait_for_result_file(
                     target_file,
                     job_wait_timeout,
+                    budget_deadline=budget_deadline,
                     now_fn=now_fn,
                     sleep_fn=sleep_fn,
                     poll_step=job_poll_step,
                 )
-                if not ready:
+                if wait_status == "budget_exhausted":
+                    return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                if wait_status != "ready":
                     return finish(
                         1,
                         "job_wait_timeout",
                         f"Timed out waiting for background job result: {target_file}",
                     )
-                next_prompt = build_resume_prompt(stop_path, result_path=target_file)
+                pending_result_path = target_file
+                next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
 
             if stop["outcome"] == "quota_wait":
@@ -539,7 +679,7 @@ def run_loop(
                     poll_step=poll_step,
                 ):
                     return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
-                next_prompt = build_resume_prompt(stop_path)
+                next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
 
         # Rule 4: cli_ok without valid stop.json stops safely without scanning summaries.
@@ -574,7 +714,7 @@ def run_loop(
                 poll_step=poll_step,
             ):
                 return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
-            next_prompt = build_resume_prompt(stop_path)
+            next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
             continue
 
         if category == "transient":
@@ -588,7 +728,7 @@ def run_loop(
                 )
             delay = TRANSIENT_BACKOFFS[consecutive_transient - 1]
             persist("waiting_transient", reason=diag_text[:240])
-            log(f"transient CLI error ({consecutive_transient}/3); backing off {delay:.0f}s")
+            log(f"transient CLI error ({consecutive_transient}/{len(TRANSIENT_BACKOFFS)}); backing off {delay:.0f}s")
             if not sleep_within_budget(
                 delay,
                 budget_deadline=budget_deadline,
@@ -597,7 +737,7 @@ def run_loop(
                 poll_step=poll_step,
             ):
                 return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
-            next_prompt = build_resume_prompt(stop_path)
+            next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
             continue
 
         return finish(
@@ -617,7 +757,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True, help="Target repository directory")
     parser.add_argument("--prompt-file", type=Path, required=True, help="Initial delivery prompt file")
-    parser.add_argument("--run-dir", type=Path, default=None, help="Private state directory outside repo")
+    parser.add_argument("--run-dir", type=Path, default=None, help="Fresh private state directory outside repo")
     parser.add_argument("--wait", default="20m", help="Quota wait interval (default: 20m)")
     parser.add_argument("--max-wait", default="6h", help="Wall-clock quota wait budget (default: 6h)")
     parser.add_argument("--job-wait-timeout", default="2h", help="Max local wait for wait_job (default: 2h)")

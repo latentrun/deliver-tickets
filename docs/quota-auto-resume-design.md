@@ -117,7 +117,7 @@ flowchart TD
 
 沿用 `scripts/codex-job.py` 的成功标准，先计算：
 - `cli_ok = (exit_code == 0 and terminal_event == "turn.completed")`
-- `session_id`：取本轮 `thread.started` 捕获的 `thread_id`（若为 `resume` 轮次则沿用已确认的 `session_id`）
+- `session_id`：仅在首次启动时由 `thread.started` 确立；后续 `resume` 若返回不同 `thread_id` 则立刻停机（退出码 `1`），绝不静默覆盖原会话。
 - `stop = parse_valid_stop_json()`（要求文件存在、JSON 合法、`outcome` 在 4 项白名单内、必填字段合法；否则视为无效）
 
 按以下 **5 条严格规则**判定：
@@ -126,16 +126,16 @@ flowchart TD
 2. **规则 2（完成必须终态与信号同时成立）**：存在有效 `stop.json` 且 `outcome == "done"` → **仅当 `cli_ok` 为真**时成功结束（退出码 `0`）；若 `exit_code != 0` 或缺 `turn.completed`，立刻判异常停机（退出码 `1`），**绝不报完成**。
 3. **规则 3（主动交接需同时满足 `cli_ok` 与持有 `session_id`）**：存在有效 `stop.json` 且 `cli_ok` 为真、且已持有确切 `session_id`：
    - `outcome == "quota_wait"` → 清零连续瞬态错误计数，进入/沿用 6 小时墙钟预算，睡 20 分钟后 `resume` 原 `session_id`；
-   - `outcome == "wait_job"` → 校验 `result_path` 为本轮专属绝对路径（具体准入条件见 4.4），宿主机本地等待该结果文件出现后（零模型调用），恢复原 `session_id` 先读取结果；路径非法或本地等待超时则停机（退出码 `1`）。
+   - `outcome == "wait_job"` → 校验 `handoff` 与 `result_path` 均为绝对路径，并只读核对 `handoff.json` 中登记的 `pending_job` 未完成且 `pending_job.result_path` 与之精确匹配；**保留已激活的 6 小时预算不变**，宿主机本地等待结果文件出现（等待与启动前均检查同一预算），就绪后恢复原 `session_id` 先读取结果；若读取该结果的首次 `resume` 遇 `503`/限额，重试时继续保留“先读该 `result_path`”指令直至主控成功完成该轮；校验失败或超时则停机（退出码 `1`）。
    - 若缺失 `session_id`，直接停机（退出码 `1`）。
 4. **规则 4（漏写/写坏信号安全停机）**：若 `cli_ok` 为真但无有效 `stop.json` → **不扫描摘要或正文**，直接停机（退出码 `1`）并输出 `summary.txt` 与日志路径交由人工核查。
 5. **规则 5（主控异常退出：先查 `session_id`，再按最终失败原因判定）**：若 `cli_ok` 为假：
    - **前置检查**：若尚未持有确切 `session_id`（例如首次 `exec` 在 `thread.started` 前即失败）→ **立刻停机（退出码 `1`）**，绝不进入盲等；
-   - **诊断来源限定**：优先读取本轮 JSONL 中的**最终失败事件**（末条 `turn.failed` 的 `error`，其次紧随其后的末条 `type == "error"` 事件）；仅当 JSONL 无任何结构化失败事件时，才回退检查 CLI 自身 `stderr.log` 的有界末尾诊断行。**严禁扫描** `summary.txt`、assistant 文本、工具输出或评审正文。
+   - **诊断来源限定**：保留事件先后顺序——若中途 `error` 之后又出现推进事件（`item.*`/`turn.started`/`turn.completed`）则清空该过时错误，优先读取末条 `turn.failed` 自带错误（若无则仅取其前尚未被推进事件清空的 `error`）；仅当 JSONL 无 `turn.failed` 且无末尾未恢复错误时，才回退读取 `stderr.log` 的最后一条 `Error:` 诊断块（或末条非噪声行）。**严禁扫描** `summary.txt`、assistant 文本、工具输出、评审正文或历史多行 `stderr`。
    - **最终失败原因优先级**：
      1. **硬错 / 明确会话失效优先停机**：若最终失败原因命中明确不可恢复错误（如 `no rollout found for thread id`、`thread/resume failed`、`session not found`、`thread not found`、`invalid_api_key`、`unexpected argument` / 参数错）→ **无条件立即停机（退出码 `1`）**，即使该轮中途日志曾出现过 `503`；
      2. **明确配额限额**：命中 Codex 配额错误（`usage_limit_exceeded`、`You've hit your usage limit`、`rate limit reached`、`Rate limit exceeded`、`429 Too Many Requests`、`insufficient_quota`、`quota exceeded`）→ 清零连续瞬态错误计数，进入/沿用 6 小时墙钟预算；
-     3. **明确瞬态错误**：仅当**最终失败原因**本身为瞬态错误（`API Error: 529`、`502`、`503`、`504`、`MODEL_CAPACITY_EXHAUSTED`、`Selected model is at capacity`、`overloaded_error`、`ECONNRESET`、`stream disconnected`）→ 连续瞬态计数 `+1`（上限 3 次，退避 `30s → 60s → 120s`），**且受当前 6 小时墙钟预算约束**；
+     3. **明确瞬态错误**：仅当**最终失败原因**本身为瞬态错误（`API Error: 529`、`502`、`503`、`504`、`MODEL_CAPACITY_EXHAUSTED`、`Selected model is at capacity`、`overloaded_error`、`ECONNRESET`、`stream disconnected`）→ 连续瞬态退避重试最多 3 次（`30s → 60s → 120s`），第 4 次连续失败停机（退出码 `1`），**且受当前 6 小时墙钟预算约束**；
      4. **其他 / 证据不足** → 立即停机（退出码 `1`）。
 
 ---
@@ -157,22 +157,21 @@ flowchart TD
    最小参数集合（已移除 `--coordinator` 与 `--resume-run`）：
    - `--repo <path>`：目标项目仓库路径（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
    - `--prompt-file <path>`：初始交付指令（含 `$deliver-tickets`、授权票据清单与边界）。
-   - `--run-dir <path>`：私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，位于仓库外；`state.json` 仅作只读现场记录供排查/人工接手）。
+   - `--run-dir <path>`：全新私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，位于仓库外；**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
    - `--wait <duration>`：限额探测间隔，默认 `20m`（支持 `s`/`m`/`h`）。
    - `--max-wait <duration>`：单次连续限额受阻的墙钟预算上限，默认 `6h`。
    - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件上限，默认 `2h`。
    - `--codex-bin <path>`：Codex 可执行文件路径，默认 `codex`（便于无副作用本地演练与测试）。
-   - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数。**启动时即完成 `resume` 兼容性校验与映射**：`-s`/`--sandbox` 映射为 `-c sandbox_mode="..."`，`--add-dir` 映射为 `-c sandbox_workspace_write.writable_roots=[...]`；对 `exec resume` 不支持的参数（`-C`/`--cd`、`-p`/`--profile`、`--approve-for-me`、`--last`、`--all`）或脚本自管参数（`--json`、`-o`）**启动瞬间报错退出**，避免首轮正常、半夜首次 `resume` 才崩溃。
+   - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数。**启动时即完成 `resume` 兼容性校验与映射（含紧凑短参数写法如 `-sworkspace-write`、`-C/tmp`、`-pwork`、`-oout.txt`）**：`-s`/`--sandbox` 映射为 `-c sandbox_mode="..."`，`--add-dir` 映射为 `-c sandbox_workspace_write.writable_roots=[...]`；对 `exec resume` 不支持或破坏续跑的参数（`-C`/`--cd`、`-p`/`--profile`、`--approve-for-me`、`--color`、`--ephemeral`、`--oss`、`--local-provider`、`--last`、`--all`）以及脚本自管参数（`--json`、`-o`、`--output-last-message`、`-h`/`--help`、`-V`/`--version`）**启动瞬间报错退出**，避免首轮正常、半夜首次 `resume` 才崩溃。
 
 2. **6 小时墙钟预算的双重门禁与连击数隔离**：
-   - **预算启动**：本轮连续受阻首次触发明确限额时记录 `budget_deadline = time.time() + max_wait`（默认 `6h`）。
-   - **长等与短退避统一受预算封顶**：只要 `budget_deadline` 已激活，**无论是限额长等（`20m`）还是瞬态短退避（`30s/60s/120s`）**，都要过两道门禁：
+   - **预算启动**：本轮运行首次触发明确限额时记录 `budget_deadline = time.time() + max_wait`（默认 `6h`）。
+   - **长等、短退避与 `wait_job` 统一受同一截止时间封顶**：只要 `budget_deadline` 已激活，无论是限额长等（`20m`）、瞬态短退避（`30s/60s/120s`）还是 `wait_job` 本地等待，均保留同一 `budget_deadline` 不清空，并过两道门禁：
      1. **睡前门禁**：若 `time.time() + planned_sleep >= budget_deadline`，说明按计划等待后已触及或越过 6 小时上限，**不进入必然超时的睡眠，立即停机返回退出码 `3`**（提示“限额等待预算已耗尽”）；
-     2. **醒后启动前门禁**：墙钟轮询睡眠（`30s` 步长）结束、**真正执行自动 `resume` 之前**，再读一次 `time.time()`；若 `time.time() >= budget_deadline`（例如因休眠唤醒偏晚），**立即停机返回退出码 `3`**，绝不在截止点后额外拉起主控。
+     2. **醒后/结果就绪启动前门禁**：睡眠或 `wait_job` 等待结束、**真正执行自动 `resume` 之前**，再读一次 `time.time()`；若 `time.time() >= budget_deadline`，**立即停机返回退出码 `3`**，绝不在原截止点之后额外拉起主控。
    - **连击数与预算解耦**：
-     - 遇到明确限额时：**清零 `consecutive_transient_errors`**，**保留 `budget_deadline` 不变**（防止被限额隔开的 4 次偶发 503 累加触发硬错）；
-     - 遇到瞬态错误时：`consecutive_transient_errors += 1`（满 3 次停机退出 `1`），**不刷新 `budget_deadline`**；
-     - 仅当某轮主控满足 `cli_ok` 且结果非 `quota_wait`（真正取得进展：`done` / `wait_job`）时，同时清零 `budget_deadline` 与 `consecutive_transient_errors`。
+     - 遇到明确限额或 `wait_job` 正常交接时：**清零 `consecutive_transient_errors`**，**保留 `budget_deadline` 不变**（防止被限额隔开的 4 次偶发 503 累加触发硬错，也防止 `wait_job` 延长预算）；
+     - 遇到瞬态错误时：依次退避 `30s → 60s → 120s` 重试，**第 4 次连续瞬态失败停机（退出码 `1`）**，且**不刷新 `budget_deadline`**。
 
 ---
 
@@ -185,11 +184,11 @@ flowchart TD
 | `done` | `cli_ok == true` | `summary` | 正常结束并输出汇总（`!cli_ok` 报 `1`） | `0` |
 | `human_decision` | 任意（最高优先） | `summary` | 立刻停机等待人工拍板 | `2` |
 | `quota_wait` | `cli_ok == true` 且持有 `session_id` | `summary`（可选 `provider` / `handoff`） | 清零 503 连击数，按 6h 墙钟预算睡 20m 后 `resume` 原 `session_id` | 循环（超预算 `3`） |
-| `wait_job` | `cli_ok == true`、持有 `session_id`、且目标 job **具备独立结果发布方** | `result_path`（本轮专属绝对路径，且已登记在本票 `handoff.json`）、`summary` | 保留原 `session_id`，宿主机本地轮询等待 `result_path` 出现后再 `resume` 原主控先读取原结果（超时报 `1`） | 循环（超时 `1`） |
+| `wait_job` | `cli_ok == true`、持有 `session_id`、且 `handoff.json` 登记了匹配的未完成 `pending_job` | `handoff`（绝对路径）、`result_path`（本轮专属绝对路径）、`summary` | 保留原 `session_id` 与已激活预算，宿主机本地轮询等待 `result_path` 出现后再 `resume` 原主控先读取原结果（校验失败/超时报 `1`，超预算报 `3`） | 循环（超时 `1` / 超预算 `3`） |
 
 **`wait_job` 的严格准入约束（解决 P2）**：
 1. **必须有结果发布方（一期选项 1）**：仅对已有结果发布器、会在完成/失败后原子落盘 `result_path` 的后台 job 启用 `wait_job`（如经 `codex-job.py` 发布的 Codex job）。一期**不新增 AGY 结果发布器**，AGY 评审/实现仍由 Codex 主控同步调用（若未来扩展 AGY 发布器，需注意本机实测 `agy 1.5.24` 终态状态位于嵌套字段 `ev["result"]["status"] == "SUCCESS"`）。
-2. **本轮专属路径防脏读**：`result_path` 必须是本次派工新建的专属文件路径（且写入该票 `handoff.json`），避免误读上一轮残留下来的 `result.json`；在 `wait_job` 开始等待前若该文件尚未出现则正常轮询，若已存在说明在主控写出 `stop.json` 期间恰好完成，直接 `resume` 原主控读取该结果即可。
+2. **必须核对本票 `handoff.json` 的 `pending_job` 防脏读**：外层进入等待前只读校验 `handoff.json` 未处于 `done`、存在未完成的 `pending_job` 对象、且其 `result_path` 与 `stop.json` 一致；缺失或不匹配直接停机（退出码 `1`）。匹配时允许接收已发布的结果文件或等待其落盘；若结果就绪后的首次 `resume` 遇 `503`/限额，重试时持续携带“先读该 `result_path`”指令直至消费完成。
 
 ---
 

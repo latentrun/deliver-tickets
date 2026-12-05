@@ -91,7 +91,7 @@ caffeinate -i python3 scripts/deliver-loop.py \
      -s danger-full-access -c 'approval_policy="never"'
 ```
 
-The wrapper keeps a single Codex coordinator `session_id`, rejects flags unsupported by `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). Use `wait_job` only for detached jobs that have a result publisher writing an exclusive `result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Exit codes: `0` done, `1` error or missing stop signal, `2` human decision required, `3` 6-hour wall-clock wait budget exhausted.
+The wrapper requires a fresh `--run-dir` (exclusive creation so an existing run is never overwritten), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; `wait_job` preserves any active quota wait budget, and phase 1 does not add an AGY result publisher. Exit codes: `0` done, `1` error or missing stop signal, `2` human decision required, `3` 6-hour wall-clock wait budget exhausted.
 
 ## Context and usage
 
