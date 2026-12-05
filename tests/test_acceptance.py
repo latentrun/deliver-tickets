@@ -41,12 +41,59 @@ class AcceptanceTest(unittest.TestCase):
             capture_output=True,
         )
 
+    def use_handoff(self):
+        candidate = self.evidence["verification"]["sha"]
+        self.evidence.update(
+            task={"id": "TICKET-42", "requirements": ["tracked.txt"]},
+            worktree=str(self.repo),
+            base_sha=candidate,
+            candidate_sha=candidate,
+            phase="delivery",
+            status="pending",
+        )
+
     def test_accepts_current_commit_and_reports_non_blocking_findings(self):
         findings = [{"priority": priority, "summary": "Follow up"} for priority in ("P2", "P3")]
         self.evidence["review"]["findings"] = findings
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["follow_ups"], findings)
+
+    def test_accepts_complete_handoff_for_current_worktree(self):
+        self.use_handoff()
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["sha"], self.evidence["candidate_sha"])
+
+    def test_blocks_stale_handoff_candidate_even_when_evidence_matches_head(self):
+        self.use_handoff()
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Changed candidate")
+        head = self.git("rev-parse", "HEAD")
+        self.evidence["verification"]["sha"] = head
+        self.evidence["review"]["sha"] = head
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("candidate_sha must match the current HEAD", result.stderr)
+
+    def test_blocks_different_linked_worktree_at_same_commit(self):
+        self.use_handoff()
+        other_worktree = self.fixture / "other"
+        self.git("worktree", "add", "--quiet", "--detach", str(other_worktree), "HEAD")
+        self.evidence["worktree"] = str(other_worktree)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("worktree must match the worktree selected by --repo", result.stderr)
+
+    def test_reports_which_handoff_evidence_is_pending(self):
+        self.use_handoff()
+        for field in ("verification", "review"):
+            with self.subTest(field=field):
+                record = self.evidence[field]
+                self.evidence[field] = None
+                result = self.run_check()
+                self.evidence[field] = record
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{field.capitalize()} evidence is pending", result.stderr)
 
     def test_blocks_old_evidence_after_a_new_commit(self):
         self.git("commit", "--quiet", "--allow-empty", "-m", "Changed candidate")

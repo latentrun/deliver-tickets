@@ -16,11 +16,22 @@ def git(repo, *args):
 
 def check(repo, evidence):
     head = git(repo, "rev-parse", "--verify", "HEAD")
+    if "candidate_sha" in evidence and evidence["candidate_sha"] != head:
+        raise ValueError("Handoff candidate_sha must match the current HEAD.")
+    if "worktree" in evidence:
+        worktree = Path(evidence["worktree"])
+        repo_root = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
+        if not worktree.is_absolute() or worktree.resolve() != repo_root:
+            raise ValueError("Handoff worktree must match the worktree selected by --repo.")
     if git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("The worktree or index has uncommitted changes or untracked files.")
 
     verification = evidence["verification"]
     review = evidence["review"]
+    if verification is None:
+        raise ValueError("Verification evidence is pending.")
+    if review is None:
+        raise ValueError("Review evidence is pending.")
     if verification["sha"] != head or review["sha"] != head:
         raise ValueError("Verification and review must both match the current HEAD.")
     if verification["passed"] is not True:

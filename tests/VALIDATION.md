@@ -10,7 +10,7 @@ From the repository root:
 python3 -B -m unittest discover -s tests -v
 ```
 
-The eight acceptance tests use temporary Git repositories. They cover matching SHA evidence, stale review, tracked changes, untracked source hidden by Git's status configuration, ignored artifacts, unresolved P0/P1, accepted P2/P3 follow-ups, and invalid evidence. The untracked-source regression fails against the original check.
+The twelve acceptance tests use temporary Git repositories. They cover complete handoffs and evidence-only records, stale candidate and evidence SHAs, mismatched linked worktrees at the same commit, and diagnostics for pending verification or review. They also cover tracked changes, untracked source hidden by Git's status configuration, ignored artifacts, unresolved P0/P1, accepted P2/P3 follow-ups, and invalid evidence. The untracked-source regression fails against the original check.
 
 The seven Codex bridge tests cover result publication, nonzero exit with a retained session ID, a missing terminal event, mixed event and diagnostic lines, creation of a private job directory, resume argument placement, and wait timeout.
 

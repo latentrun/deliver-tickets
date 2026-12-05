@@ -1,6 +1,50 @@
 # Acceptance and continuation
 
-Keep this information with the ticket or in a private local record when tracker writes are unavailable. Include the worktree and branch, approved ticket and stop point, baseline and candidate SHA, chosen roles and session IDs, completed checks and their results, current blocker, and next action. Use one current record rather than a separate state tracker.
+## Ticket handoff
+
+Keep one current `handoff.json` per ticket inside its task worktree. Prefer a project-approved ignored directory. Otherwise use `.deliver-tickets/<task-key>/` and an authorized local Git exclude rule. Locate the exclude file with `git -C "$task_worktree" rev-parse --path-format=absolute --git-path info/exclude`. The same exclude file applies to all linked worktrees in the repository. Use `git check-ignore` to verify the actual path and `git ls-files` to confirm that handoff artifacts are untracked. Use Markdown or native artifacts for longer evidence and link to existing files. Resolve relative evidence paths from the handoff directory and repository requirements from the task worktree.
+
+The coordinator is the sole writer of the record. Persist a finished phase's result before advancing the phase. Use `implementation`, `verification`, `review`, or `delivery` for `phase` and `pending`, `running`, `blocked`, or `done` for `status`. On resume, read the recorded phase and pending job before launching work. Add session IDs, result paths, or a blocker and next action when needed for recovery. Set unavailable candidate, verification, or review records to `null`.
+
+When the reviewer lacks access to the external ticket, save its source URL, approved ticket text, and relevant approved comments in `ticket.md` in the ignored handoff directory. Link this snapshot as `task.ticket_snapshot`, relative to the handoff directory, and refresh it when the approved scope or acceptance criteria change.
+
+```json
+{
+  "task": {
+    "id": "TICKET-42",
+    "requirements": ["docs/spec.md#inventory"],
+    "ticket_snapshot": "ticket.md"
+  },
+  "worktree": "/absolute/path/to/task-worktree",
+  "base_sha": "FULL_BASE_SHA",
+  "candidate_sha": "FULL_CANDIDATE_SHA",
+  "phase": "review",
+  "status": "pending",
+  "verification": {
+    "sha": "FULL_CANDIDATE_SHA",
+    "passed": true,
+    "evidence": "verification.md"
+  },
+  "review": null
+}
+```
+
+### Across tickets
+
+Check that the next ticket's actual baseline contains each dependency's accepted commit or verified integrated equivalent. For a squash or rebase, use the integrated commit after verifying that it carries the accepted change. Keep the accepted and integrated SHAs, check results, gaps, and follow-ups in the authorized tracker or a local delivery record outside the task worktree. Start the next ticket with its own handoff and read the integrated code and contracts from Git. If the next ticket needs a specific local artifact, retain it and record its SHA and accessible path before removing the old worktree. Pause the dependent check if that artifact is missing.
+
+## Review preflight
+
+Use the task worktree recorded at setup as the expected path. Compare it with the worktree containing the handoff file and the worktree declared in the record. Compare the expected candidate SHA with `candidate_sha` and the task worktree's actual HEAD. Resolve these values with the existing Git commands before launching review. Stop on a mismatch. A separately authorized review worktree can read the original handoff by absolute path after its own HEAD is checked against the candidate.
+
+Give the reviewer the handoff path and expected SHA. The reviewer reads the approved ticket or its linked snapshot, the linked repository requirements, and repository rules. The reviewer compares the full base-to-candidate Git diff and follows evidence pointers as needed. Use bounded reads that preserve full diff coverage. If the reviewer cannot access local materials, prepare the required fixed-SHA inputs locally for review. Keep each check or verdict tied to the SHA it evaluated when the candidate changes.
+
+## Product acceptance
+
+- The implementation CLI runs the required tests and real product scenarios against the clean, committed candidate. A separate authorized CLI can run checks that need a different environment or an independent execution. Reuse existing evidence when the changed behavior and environment leave it valid.
+- The executor writes the evidence summary, raw logs, and browser captures to a verified ignored handoff directory or outside the task worktree. Return one compact summary with the full candidate SHA, the observed HEAD and worktree status after verification, and the command or entry point, observed result, and evidence path for every required check. List skipped or blocked checks. Include rendered views and affected interactions for UI changes and independent reference results for critical calculations.
+- The independent reviewer checks evidence coverage and quality. If a check needs writes, a container, or a browser, the coordinator assigns that targeted check to the authorized executor. The reviewer keeps read-only access.
+- The coordinator checks that the evidence covers the approved criteria and matches the candidate. Missing, stale, or contradictory evidence goes back to the executor as a specific request. The local acceptance check can confirm the SHA and review verdict.
 
 ## Before acceptance
 
@@ -9,14 +53,13 @@ The coordinator confirms the applicable requirements and classifies review findi
 From the skill directory, run this optional local check with Python 3:
 
 ```sh
-python3 scripts/check-acceptance.py "$evidence_file" --repo "$task_worktree"
+python3 scripts/check-acceptance.py "$handoff_file" --repo "$task_worktree"
 ```
 
-Set the shell variables to absolute paths. Keep the evidence file and transient logs outside the task worktree, or in a path already ignored for local artifacts. Use the full commit hash in both records. Set `verification.passed` after the coordinator verifies the required checks and `review.verdict` after independent review. Populate `review.findings` with the validated findings that remain open. Retain resolved and rejected findings and their dispositions in the human-readable record.
+Set the shell variables to absolute paths. Use the full commit hash in both records. Set `verification.passed` after the coordinator verifies the required checks. After independent review, update the `review` field in `handoff.json` as shown below, preserving `verification` and all other fields. Populate `review.findings` with the validated findings that remain open. Retain resolved and rejected findings and their dispositions in the human-readable record.
 
 ```json
 {
-  "verification": {"sha": "FULL_CANDIDATE_SHA", "passed": true},
   "review": {
     "sha": "FULL_CANDIDATE_SHA",
     "verdict": "pass",
@@ -25,7 +68,7 @@ Set the shell variables to absolute paths. Keep the evidence file and transient 
 }
 ```
 
-The check compares the actual HEAD to both records and blocks on pending tracked changes, untracked files that Git does not ignore, and validated P0/P1 findings. It reports P2/P3 as follow-ups and reads the repository without writing to it or the tracker. The coordinator still applies repository requirements and ensures the evidence came from the required checks and independent reviewer.
+The check matches the handoff worktree to the worktree selected by `--repo`. It compares HEAD to `candidate_sha` and to both evidence records. It blocks on pending evidence, tracked changes, untracked files that Git does not ignore, and validated P0/P1 findings. It reports P2/P3 as follow-ups and reads the repository without writing to it or the tracker. The coordinator still applies repository requirements and ensures the evidence came from the required checks and independent reviewer.
 
 ## Stop and resume examples
 

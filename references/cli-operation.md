@@ -31,7 +31,7 @@ Apply the role's permissions to that invocation. Keep event logs outside the wor
 
 ## Review
 
-Start from a committed candidate with a clean worktree. Set read-only and a noninteractive approval policy explicitly for both new and resumed review runs:
+Start from a committed candidate with a clean worktree and run the [review preflight](acceptance.md#review-preflight). Set read-only and a noninteractive approval policy explicitly for both new and resumed review runs:
 
 ```sh
 codex exec -s read-only -c 'approval_policy="never"' \
@@ -51,11 +51,12 @@ Have the reviewer cite its candidate SHA. On a correction, send the new SHA, del
 
 ## Completion and failure
 
-- Verify access from the actual coordinator environment. Use the first authorized read of the ticket to check the tracker client. If GitHub CLI is missing or denied, check the exact error and use an available authenticated GitHub integration within the same authorization. Record a coordinator handoff in the existing ticket record with the phase, candidate, outstanding work, and the usage boundary between sessions.
+- Verify access from the actual coordinator environment. Use the first authorized read of the ticket to check the tracker client. If GitHub CLI is missing or denied, check the exact error and use an available authenticated GitHub integration within the same authorization. On a coordinator handoff, update the local `handoff.json` with the phase, candidate, outstanding work, and the usage boundary between sessions.
 - In Codex JSONL, save the ID from `thread.started`. Use the terminal event together with the process exit status. `turn.completed` usage can be cumulative across a resumed thread. Use a single final reading per session or differences between verified cumulative readings. Keep separate sessions separate and distinguish cache hits.
 - In AGY structured output, retain the conversation ID, terminal status, and usage. In stream mode use the final result event. Check the structured status as well as the exit code. Record failure if a run ended without a usable result, even if a partial summary exists.
-- Use the calling host's completion event or a blocking wait. When AGY can launch Codex with the current permissions, run it as a native background task and yield until the event. If the direct launch fails because the child cannot use the user's local configuration or provider connection, use the [local Codex job bridge](#local-codex-job-bridge).
-- For Codex App or CLI, prefer a supported host completion event. Otherwise let a local process wait and return one result. A tool yield indicates the job is still pending. If a bounded wait returns while the job is pending, continue waiting on that job and check logs only for a reported failure, timeout, or request for input. When automatic delivery of a completion event is unavailable, keep the worktree and recovery record for explicit continuation.
+- Run long jobs under a local process that waits and stores the result. Use one native background task when the host can deliver its completion event to the coordinator. AGY can run Codex that way when permissions allow. If the child cannot access its local configuration or provider, use the [local Codex job bridge](#local-codex-job-bridge).
+- When the host supports a blocking wait, keep that wait inside the local process. If a Codex App or CLI tool yields without delivering completion events, keep the background job and its result path in `handoff.json` and yield for explicit continuation. On continuation, read the saved result before starting work. A tool yield means the job is pending. Skip periodic model calls to check process status or tail logs.
+- Return the job status, session ID, and evidence pointers on completion, failure, or a reported request for input. Keep logs local and read a bounded excerpt for diagnosis. A runner timeout describes the wait. Check the original job before starting another.
 - After a change to the review launch path, model, or permissions, verify that the reviewer can return a structured result using the focused review when applicable or a small probe. Reuse a working launch path. After a failed review, keep any confirmed coverage and diagnose from the terminal status and relevant log excerpt before resending material. Resume with the missing material or corrected increment when the session is usable. If coverage cannot be recovered, send the full candidate in bounded parts.
 
 ### Local Codex job bridge
