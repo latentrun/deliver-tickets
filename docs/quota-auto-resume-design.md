@@ -157,10 +157,10 @@ flowchart TD
    最小参数集合（已移除 `--coordinator` 与 `--resume-run`）：
    - `--repo <path>`：目标项目仓库路径（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
    - `--prompt-file <path>`：初始交付指令（含 `$deliver-tickets`、授权票据清单与边界）。
-   - `--run-dir <path>`：全新私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，位于仓库外；**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
+   - `--run-dir <path>`：全新私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，**必须位于目标仓库及 Git 工作树之外**，否则创建前即报错拒绝；且**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
    - `--wait <duration>`：限额探测间隔，默认 `20m`（支持 `s`/`m`/`h`）。
-   - `--max-wait <duration>`：单次连续限额受阻的墙钟预算上限，默认 `6h`。
-   - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件上限，默认 `2h`。
+   - `--max-wait <duration>`：**本次运行自首次限额起，允许自动续跑的墙钟窗口**，默认 `6h`（首次限额确立截止时间后沿用到本次运行结束；例如 00:00 首次限额、00:20 恢复并正常工作到 06:05 再次遇限额，将直接退出 `3`）。
+   - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件的严格时限，默认 `2h`（到达或超过该时限即停机报 `1`，不再采信超时后才出现的结果文件）。
    - `--codex-bin <path>`：Codex 可执行文件路径，默认 `codex`（便于无副作用本地演练与测试）。
    - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数。**启动时即完成 `resume` 兼容性校验与映射（含紧凑短参数写法如 `-sworkspace-write`、`-C/tmp`、`-pwork`、`-oout.txt`）**：`-s`/`--sandbox` 映射为 `-c sandbox_mode="..."`，`--add-dir` 映射为 `-c sandbox_workspace_write.writable_roots=[...]`；对 `exec resume` 不支持或破坏续跑的参数（`-C`/`--cd`、`-p`/`--profile`、`--approve-for-me`、`--color`、`--ephemeral`、`--oss`、`--local-provider`、`--last`、`--all`）以及脚本自管参数（`--json`、`-o`、`--output-last-message`、`-h`/`--help`、`-V`/`--version`）**启动瞬间报错退出**，避免首轮正常、半夜首次 `resume` 才崩溃。
 

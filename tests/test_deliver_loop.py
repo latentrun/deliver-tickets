@@ -217,6 +217,52 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(stop_file.read_text(encoding="utf-8"), orig_stop)
         self.assertEqual(prompt_file.read_text(encoding="utf-8"), orig_prompt)
 
+    def test_run_dir_inside_repo_is_rejected_before_creating_files(self):
+        nested = self.repo / "sub" / "run-inside"
+        for bad_dir in (self.repo, self.repo / "run-inside", nested):
+            with self.subTest(bad_dir=bad_dir):
+                with self.assertRaises(ValueError):
+                    self.run_with_script([], run_dir=bad_dir)
+        self.assertFalse((self.repo / "run-inside").exists())
+        self.assertFalse((self.repo / "sub").exists())
+
+    def test_wait_job_enforces_strict_job_timeout_even_if_file_appears_after_deadline(self):
+        late_result = self.root / "job-late" / "result.json"
+        late_result.parent.mkdir()
+        handoff = self.write_handoff("TICKET-LATE", result_path=late_result)
+        clock = FakeClock(start=1000.0)
+        orig_sleep = clock.sleep
+
+        def wake_late_with_file(seconds):
+            # Timeout is 10s (deadline=1010); simulate waking at t=1011 with file now present.
+            orig_sleep(seconds + 6.0)
+            late_result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+        clock.sleep = wake_late_with_file
+
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-late"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(late_result),
+                        "summary": "Worker running",
+                    },
+                }
+            ],
+            job_timeout=10.0,
+            clock=clock,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_wait_timeout")
+        self.assertEqual(len(calls), 1)
+
     def test_counterexample_done_with_nonzero_exit_or_missing_terminal_fails(self):
         for name, step in (
             (

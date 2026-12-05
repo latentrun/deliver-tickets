@@ -420,6 +420,8 @@ def wait_for_result_file(
         current = now_fn()
         if budget_deadline is not None and current >= budget_deadline:
             return "budget_exhausted"
+        if current >= job_deadline:
+            return "timeout"
         if result_path.is_file():
             return "ready"
         wait_end = (
@@ -433,6 +435,28 @@ def wait_for_result_file(
                 return "budget_exhausted"
             return "timeout"
         sleep_fn(min(poll_step, remaining))
+
+
+def validate_run_dir_outside_repo(run_dir, repo):
+    run_resolved = run_dir.resolve()
+    boundaries = [repo.resolve()]
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        top = ""
+    if top:
+        top_path = Path(top).resolve()
+        if top_path not in boundaries:
+            boundaries.append(top_path)
+    for boundary in boundaries:
+        if run_resolved == boundary or run_resolved.is_relative_to(boundary):
+            raise ValueError(
+                f"Run directory must be outside repository {boundary}: {run_dir}"
+            )
 
 
 def default_runner(command, cwd, prompt_text, events_path, stderr_path):
@@ -474,6 +498,7 @@ def run_loop(
         raise ValueError(f"Prompt file not found: {prompt_file}")
 
     exec_flags, resume_flags = prepare_codex_flags(raw_codex_flags)
+    validate_run_dir_outside_repo(run_dir, repo)
     base_prompt = prompt_file.read_text(encoding="utf-8")
 
     # Exclusively create a fresh run_dir before any chmod, write, or unlink.
@@ -759,7 +784,11 @@ def main(argv=None):
     parser.add_argument("--prompt-file", type=Path, required=True, help="Initial delivery prompt file")
     parser.add_argument("--run-dir", type=Path, default=None, help="Fresh private state directory outside repo")
     parser.add_argument("--wait", default="20m", help="Quota wait interval (default: 20m)")
-    parser.add_argument("--max-wait", default="6h", help="Wall-clock quota wait budget (default: 6h)")
+    parser.add_argument(
+        "--max-wait",
+        default="6h",
+        help="Wall-clock window from first quota hit during which auto-resume is allowed (default: 6h)",
+    )
     parser.add_argument("--job-wait-timeout", default="2h", help="Max local wait for wait_job (default: 2h)")
     parser.add_argument("--codex-bin", default="codex", help="Codex executable path")
     parser.add_argument("codex_flags", nargs=argparse.REMAINDER, help="Flags after '--' for Codex")
