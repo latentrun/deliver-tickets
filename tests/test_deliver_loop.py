@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import shlex
 import os
 from pathlib import Path
 import tempfile
@@ -123,7 +124,7 @@ class DeliverLoopTest(unittest.TestCase):
         return result, calls, clock, run_dir
 
     def test_prepare_flags_translates_compact_and_long_and_rejects_incompatible(self):
-        exec_flags, resume_flags = LOOP.prepare_codex_flags(
+        exec_flags, resume_flags, model_flags = LOOP.prepare_codex_flags(
             [
                 "--",
                 "-m",
@@ -139,8 +140,6 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(
             exec_flags,
             [
-                "-m",
-                "gpt-6.2-sol",
                 "-s",
                 "danger-full-access",
                 "--add-dir",
@@ -154,8 +153,6 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(
             resume_flags,
             [
-                "-m",
-                "gpt-6.2-sol",
                 "-c",
                 'sandbox_mode="danger-full-access"',
                 "-c",
@@ -165,7 +162,9 @@ class DeliverLoopTest(unittest.TestCase):
             ],
         )
 
-        e2, r2 = LOOP.prepare_codex_flags(["-s=workspace-write"])
+        self.assertEqual(model_flags, ["-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'])
+
+        e2, r2, _ = LOOP.prepare_codex_flags(["-s=workspace-write"])
         self.assertEqual(e2, ["-s", "workspace-write"])
         self.assertEqual(r2, ["-c", 'sandbox_mode="workspace-write"'])
 
@@ -196,6 +195,51 @@ class DeliverLoopTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     LOOP.prepare_codex_flags(bad)
+
+    def test_coordinator_model_is_shared_by_initial_auto_and_interactive_resume(self):
+        for name, overrides, expected in (
+            ("default", [], ["-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"']),
+            ("effort only", ['-cmodel_reasoning_effort="high"'], [
+                "-c", 'model_reasoning_effort="high"', "-m", "gpt-6.2-sol",
+            ]),
+            ("model only", ["--model=gpt-6.2-astra"], [
+                "-m", "gpt-6.2-astra", "-c", 'model_reasoning_effort="medium"',
+            ]),
+            ("model and effort", ["-mgpt-6.2-astra", '--config=model_reasoning_effort="high"'], [
+                "-m", "gpt-6.2-astra", "-c", 'model_reasoning_effort="high"',
+            ]),
+            ("model via config", ["--config", 'model="gpt-6.2-astra"'], [
+                "-c", 'model="gpt-6.2-astra"', "-c", 'model_reasoning_effort="medium"',
+            ]),
+        ):
+            with self.subTest(case=name):
+                result, calls, _, run_dir = self.run_with_script(
+                    [
+                        {
+                            "events": [
+                                {"type": "thread.started", "thread_id": "sid-model"},
+                                {"type": "turn.completed"},
+                            ],
+                            "stop": {"outcome": "quota_wait", "summary": "Wait once"},
+                        },
+                        {
+                            "events": [{"type": "turn.completed"}],
+                            "stop": {"outcome": "done", "summary": "Resumed"},
+                        },
+                    ],
+                    flags=["--", *overrides, "-s", "danger-full-access"],
+                )
+                self.assertEqual(result["exit_code"], 0)
+                for call, trailing in zip(calls, (
+                    ["-s", "danger-full-access", "-"],
+                    ["-c", 'sandbox_mode="danger-full-access"', "sid-model", "-"],
+                )):
+                    command = call["command"]
+                    self.assertEqual(command[command.index("-o") + 2:], expected + trailing)
+                _, resume = result["resume_command"].split(" && ", 1)
+                self.assertEqual(shlex.split(resume), ["codex", "resume", *expected, "sid-model"])
+                state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["resume_command"], result["resume_command"])
 
     def test_reusing_existing_run_dir_fails_without_modifying_files_or_mode(self):
         existing = self.root / "existing-run"
@@ -873,7 +917,8 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertIn(str(run_dir), logs[0])
         self.assertIn(str(run_dir / "state.json"), logs[0])
         self.assertIn(str(run_dir / "attempts"), logs[0])
-        expected_resume = f"cd {self.repo} && codex resume sid-inline"
+        expected_resume = (f"cd {self.repo} && codex resume -m gpt-6.2-sol "
+                           "-c 'model_reasoning_effort=\"medium\"' sid-inline")
         self.assertEqual(result["resume_command"], expected_resume)
         self.assertIn("Resume interactively:", logs[-1])
         self.assertIn(f"  {expected_resume}", logs[-1])
@@ -933,7 +978,8 @@ class DeliverLoopTest(unittest.TestCase):
         )
         self.assertEqual(result["exit_code"], 130)
         self.assertEqual(result["status"], "interrupted")
-        expected_cmd = f"cd '{spaced_repo}' && codex resume sid-int"
+        expected_cmd = (f"cd '{spaced_repo}' && codex resume -m gpt-6.2-sol "
+                        "-c 'model_reasoning_effort=\"medium\"' sid-int")
         self.assertEqual(result["resume_command"], expected_cmd)
         self.assertIn(f"  {expected_cmd}", logs[-1])
         self.assertIn(str(spaced_repo / ".deliver-tickets" / "07" / "handoff.json"), logs[-1])

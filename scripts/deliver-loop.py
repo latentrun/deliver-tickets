@@ -13,6 +13,9 @@ import subprocess
 import sys
 import time
 
+DEFAULT_COORDINATOR_MODEL = "gpt-6.2-sol"
+DEFAULT_COORDINATOR_EFFORT = "medium"
+
 VALID_OUTCOMES = ("done", "human_decision", "quota_wait", "wait_job")
 TRANSIENT_BACKOFFS = (30.0, 60.0, 120.0)
 STDERR_TAIL_BYTES = 8192
@@ -103,89 +106,89 @@ def prepare_codex_flags(raw_flags):
 
     exec_flags = []
     resume_flags = []
+    model_flags = []
+    model_overridden = False
+    effort_overridden = False
     add_dirs = []
-    idx = 0
-    while idx < len(flags):
-        token = flags[idx]
-        if token == "-":
-            raise ValueError("Do not pass '-' stdin sentinel; deliver-loop manages stdin.")
+    value_flags = {
+        "--sandbox": "-s",
+        "-s": "-s",
+        "--add-dir": "--add-dir",
+        "--model": "-m",
+        "-m": "-m",
+        "--config": "-c",
+        "-c": "-c",
+    }
+    tokens = iter(flags)
+    for token in tokens:
+        if token in ("-", "--"):
+            raise ValueError(f"Do not pass {token!r}; deliver-loop manages stdin.")
 
         if token.startswith("--"):
-            flag_name, has_eq, eq_val = token.partition("=")
-            if flag_name in OWNED_LONG_FLAGS:
-                raise ValueError(f"Flag {flag_name} is managed by deliver-loop.")
-            if flag_name in RESUME_UNSUPPORTED_LONG_FLAGS:
-                hint = " Use --repo instead." if flag_name == "--cd" else ""
-                if flag_name == "--ephemeral":
-                    hint = " Persistent sessions are required for resume."
-                raise ValueError(
-                    f"Flag {flag_name} is not compatible with 'codex exec resume'.{hint}"
-                )
-            if flag_name == "--sandbox":
-                if has_eq:
-                    mode = eq_val
-                    idx += 1
-                else:
-                    if idx + 1 >= len(flags):
-                        raise ValueError("Flag --sandbox requires a value.")
-                    mode = flags[idx + 1]
-                    idx += 2
-                if not mode.strip():
-                    raise ValueError("Flag --sandbox requires a non-empty value.")
-                exec_flags.extend(["-s", mode])
-                resume_flags.extend(["-c", f"sandbox_mode={json.dumps(mode)}"])
-                continue
-            if flag_name == "--add-dir":
-                if has_eq:
-                    directory = eq_val
-                    idx += 1
-                else:
-                    if idx + 1 >= len(flags):
-                        raise ValueError("Flag --add-dir requires a directory path.")
-                    directory = flags[idx + 1]
-                    idx += 2
-                if not directory.strip():
-                    raise ValueError("Flag --add-dir requires a non-empty directory path.")
-                exec_flags.extend(["--add-dir", directory])
-                add_dirs.append(directory)
-                continue
+            flag_name, has_value, value = token.partition("=")
+        elif token.startswith("-"):
+            flag_name, value = token[:2], token[2:]
+            has_value = bool(value)
+            if value.startswith("="):
+                value = value[1:]
+        else:
+            flag_name, has_value, value = token, False, ""
+
+        if flag_name in OWNED_SHORT_FLAGS or flag_name in OWNED_LONG_FLAGS:
+            raise ValueError(f"Flag {flag_name} is managed by deliver-loop.")
+        if flag_name in RESUME_UNSUPPORTED_SHORT_FLAGS or flag_name in RESUME_UNSUPPORTED_LONG_FLAGS:
+            hint = ""
+            if flag_name in ("-C", "--cd"):
+                hint = " Use --repo instead."
+            elif flag_name == "--ephemeral":
+                hint = " Persistent sessions are required for resume."
+            raise ValueError(
+                f"Flag {flag_name} is not compatible with 'codex exec resume'.{hint}"
+            )
+
+        flag = value_flags.get(flag_name)
+        if flag is None:
             exec_flags.append(token)
             resume_flags.append(token)
-            idx += 1
             continue
 
-        if token.startswith("-") and len(token) >= 2:
-            short = token[:2]
-            if short in OWNED_SHORT_FLAGS:
-                raise ValueError(f"Flag {short} is managed by deliver-loop.")
-            if short in RESUME_UNSUPPORTED_SHORT_FLAGS:
-                hint = " Use --repo instead." if short == "-C" else ""
-                raise ValueError(
-                    f"Flag {short} is not compatible with 'codex exec resume'.{hint}"
-                )
-            if short == "-s":
-                if len(token) > 2:
-                    mode = token[3:] if token[2] == "=" else token[2:]
-                    idx += 1
+        if not has_value:
+            value = next(tokens, "")
+        if not value.strip() or value.startswith("-"):
+            raise ValueError(f"Flag {flag_name} requires a value.")
+
+        if flag == "-m":
+            model_overridden = True
+            model_flags.extend([flag, value])
+            continue
+
+        if flag == "-c":
+            key, equals, _ = value.partition("=")
+            key = key.strip()
+            if equals and key in ("model", "model_reasoning_effort"):
+                if key == "model":
+                    model_overridden = True
                 else:
-                    if idx + 1 >= len(flags):
-                        raise ValueError("Flag -s requires a value.")
-                    mode = flags[idx + 1]
-                    idx += 2
-                if not mode.strip():
-                    raise ValueError("Flag -s requires a non-empty value.")
-                exec_flags.extend(["-s", mode])
-                resume_flags.extend(["-c", f"sandbox_mode={json.dumps(mode)}"])
+                    effort_overridden = True
+                model_flags.extend([flag, value])
                 continue
 
-        exec_flags.append(token)
-        resume_flags.append(token)
-        idx += 1
+        exec_flags.extend([flag, value])
+        if flag == "-s":
+            resume_flags.extend(["-c", f"sandbox_mode={json.dumps(value)}"])
+        elif flag == "--add-dir":
+            add_dirs.append(value)
+        else:
+            resume_flags.extend([flag, value])
 
     if add_dirs:
         roots = json.dumps(add_dirs)
         resume_flags.extend(["-c", f"sandbox_workspace_write.writable_roots={roots}"])
-    return exec_flags, resume_flags
+    if not model_overridden:
+        model_flags.extend(["-m", DEFAULT_COORDINATOR_MODEL])
+    if not effort_overridden:
+        model_flags.extend(["-c", f"model_reasoning_effort={json.dumps(DEFAULT_COORDINATOR_EFFORT)}"])
+    return exec_flags, resume_flags, model_flags
 
 
 def build_initial_prompt(base_prompt, stop_path):
@@ -389,10 +392,11 @@ def verify_pending_job_in_handoff(handoff_path, result_path):
     return None
 
 
-def build_resume_command(repo, session_id):
+def build_resume_command(repo, session_id, model_flags):
     if not session_id:
         return None
-    return f"cd {shlex.quote(str(repo))} && codex resume {shlex.quote(session_id)}"
+    command = shlex.join(["codex", "resume", *model_flags, session_id])
+    return f"cd {shlex.quote(str(repo))} && {command}"
 
 
 def format_start_banner(repo, run_dir, state_path, prompt_path, attempts_dir):
@@ -563,7 +567,7 @@ def run_loop(
     if not isinstance(base_prompt, str) or not base_prompt.strip():
         raise ValueError("Prompt must be non-empty.")
 
-    exec_flags, resume_flags = prepare_codex_flags(raw_codex_flags)
+    exec_flags, resume_flags, model_flags = prepare_codex_flags(raw_codex_flags)
     validate_run_dir_outside_repo(run_dir, repo)
 
     # Exclusively create a fresh run_dir before any chmod, write, or unlink.
@@ -623,7 +627,7 @@ def run_loop(
                 "run_dir": str(run_dir),
                 "state_file": str(state_path),
                 "session_id": session_id,
-                "resume_command": build_resume_command(repo, session_id),
+                "resume_command": build_resume_command(repo, session_id, model_flags),
                 "attempt": attempt,
                 "first_quota_at": first_quota_at,
                 "budget_deadline": budget_deadline,
@@ -641,7 +645,7 @@ def run_loop(
         )
 
     def finish(exit_code, status, reason):
-        resume_cmd = build_resume_command(repo, session_id)
+        resume_cmd = build_resume_command(repo, session_id, model_flags)
         persist(status, exit_code=exit_code, reason=reason)
         log_raw(
             format_finish_summary(
@@ -699,6 +703,7 @@ def run_loop(
                 "--json",
                 "-o",
                 str(summary_path),
+                *model_flags,
                 *exec_flags,
                 "-",
             ]
@@ -710,6 +715,7 @@ def run_loop(
                 "--json",
                 "-o",
                 str(summary_path),
+                *model_flags,
                 *resume_flags,
                 session_id,
                 "-",
