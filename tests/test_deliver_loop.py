@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -836,6 +838,101 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertTrue((run_dir / "attempts" / "002-stop.json").is_file())
         self.assertFalse((run_dir / "stop.json").exists())
         self.assertEqual(run_dir.stat().st_mode & 0o077, 0)
+
+    def test_inline_prompt_text_runs_without_prompt_file(self):
+        run_dir = self.next_run_dir()
+        logs = []
+        stop_path = run_dir / "stop.json"
+
+        def runner(command, cwd, prompt_text, events_path, stderr_path):
+            self.assertEqual(cwd, self.repo)
+            self.assertIn("Deliver TICKET-07 inline.", prompt_text)
+            self.assertIn(str(stop_path), prompt_text)
+            events_path.write_text(
+                json.dumps({"type": "thread.started", "thread_id": "sid-inline"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+                encoding="utf-8",
+            )
+            stderr_path.write_text("", encoding="utf-8")
+            stop_path.write_text(json.dumps({"outcome": "done", "summary": "Inline ok"}), encoding="utf-8")
+            return 0
+
+        result = LOOP.run_loop(
+            repo=self.repo,
+            prompt_text="Deliver TICKET-07 inline.",
+            run_dir=run_dir,
+            wait_seconds=60.0,
+            max_wait_seconds=600.0,
+            job_wait_timeout=60.0,
+            runner=runner,
+            log_fn=logs.append,
+        )
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn(f"run_dir: {run_dir}", logs[0])
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIsNone(state["prompt_file"])
+        self.assertIn("Deliver TICKET-07 inline.", (run_dir / "prompt.txt").read_text(encoding="utf-8"))
+
+    def test_prompt_validation_rejects_empty_both_or_neither(self):
+        empty_file = self.root / "empty.md"
+        empty_file.write_text("   \n\t ", encoding="utf-8")
+        for name, kwargs in (
+            ("neither", {}),
+            ("both", {"prompt_file": self.prompt, "prompt_text": "inline"}),
+            ("blank_inline", {"prompt_text": "   \n"}),
+            ("blank_file", {"prompt_file": empty_file}),
+        ):
+            with self.subTest(case=name):
+                run_dir = self.next_run_dir()
+                with self.assertRaises(ValueError):
+                    LOOP.run_loop(
+                        repo=self.repo,
+                        run_dir=run_dir,
+                        wait_seconds=60.0,
+                        max_wait_seconds=600.0,
+                        job_wait_timeout=60.0,
+                        **kwargs,
+                    )
+                self.assertFalse(run_dir.exists())
+
+    def test_main_defaults_repo_to_cwd_and_accepts_inline_prompt(self):
+        orig_cwd = Path.cwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, orig_cwd)
+
+        captured = {}
+        run_dir = self.next_run_dir()
+
+        def fake_run_loop(**kwargs):
+            captured.update(kwargs)
+            return {
+                "exit_code": 0,
+                "status": "done",
+                "reason": "ok",
+                "session_id": "sid-main",
+                "attempts": 1,
+                "run_dir": str(kwargs["run_dir"]),
+            }
+
+        orig_run_loop = LOOP.run_loop
+        LOOP.run_loop = fake_run_loop
+        self.addCleanup(setattr, LOOP, "run_loop", orig_run_loop)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc = LOOP.main(["--prompt", "Deliver 07", "--run-dir", str(run_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["repo"], self.repo.resolve())
+        self.assertEqual(captured["prompt_text"], "Deliver 07")
+        self.assertIsNone(captured["prompt_file"])
+        self.assertEqual(captured["raw_codex_flags"], [])
+
+    def test_main_rejects_both_prompt_and_prompt_file(self):
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                LOOP.main(["--prompt", "inline", "--prompt-file", str(self.prompt)])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

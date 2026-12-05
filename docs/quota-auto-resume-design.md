@@ -146,18 +146,16 @@ flowchart TD
 
 1. **启动命令示例**：
    ```sh
-   # 在 tmux 中运行；-- 之后显式透传已授权的主控模型与权限参数（实测夜间主控需 danger-full-access）
-   caffeinate -i python3 scripts/deliver-loop.py \
-     --repo /abs/path/to/target-repo \
-     --prompt-file /abs/path/to/task-brief.md \
+   # 在 tmux / zellij 中运行；不传 -- ... 时继承 ~/.codex/config.toml 默认模型与权限，需覆盖时在 -- 后透传
+   caffeinate -i python3 "$skill_dir/scripts/deliver-loop.py" \
      --wait 20m \
      --max-wait 6h \
-     -- -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s danger-full-access -c 'approval_policy="never"'
+     --prompt '使用 $deliver-tickets 仅交付 TICKET-07（本地验收边界）。'
    ```
    最小参数集合（已移除 `--coordinator` 与 `--resume-run`）：
-   - `--repo <path>`：目标项目仓库路径（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
-   - `--prompt-file <path>`：初始交付指令（含 `$deliver-tickets`、授权票据清单与边界）。
-   - `--run-dir <path>`：全新私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，**必须位于目标仓库及 Git 工作树之外**，否则创建前即报错拒绝；且**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
+   - `--repo <path>`：目标项目仓库路径，**默认当前工作目录**（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
+   - `--prompt <text>` / `--prompt-file <path>`：二选一必填，支持命令行直接写短提示词或传入长提示词文件（均须非空，落盘至 `<run-dir>/prompt.txt`）。
+   - `--run-dir <path>`：全新私有运行目录（默认自动创建 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/` 并打印路径，权限 `0700`，**必须位于目标仓库及 Git 工作树之外**，否则创建前即报错拒绝；且**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
    - `--wait <duration>`：限额探测间隔，默认 `20m`（支持 `s`/`m`/`h`）。
    - `--max-wait <duration>`：**本次运行自首次限额起，允许自动续跑的墙钟窗口**，默认 `6h`（首次限额确立截止时间后沿用到本次运行结束；例如 00:00 首次限额、00:20 恢复并正常工作到 06:05 再次遇限额，将直接退出 `3`）。
    - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件的严格时限，默认 `2h`（到达或超过该时限即停机报 `1`，不再采信超时后才出现的结果文件）。

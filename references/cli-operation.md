@@ -79,16 +79,13 @@ Choose the permission arguments for the assigned role. The helper adds Codex JSO
 
 ### Unattended quota wait loop
 
-For overnight runs across 5-hour quota windows, run the host Codex coordinator under `scripts/deliver-loop.py` inside `tmux` with `caffeinate -i`. Pass the authorized coordinator flags after `--`. Because Codex `workspace-write` blocks `.git/` worktree operations and AGY conversation persistence under `~/.gemini/antigravity-cli/conversations/`, unattended host coordinator runs that create worktrees and invoke AGY require explicit `-s danger-full-access -c 'approval_policy="never"'` authorization.
+For overnight runs across 5-hour quota windows, run the host Codex coordinator under `scripts/deliver-loop.py` inside `tmux` or `zellij` with `caffeinate -i`. Pass `--prompt` for inline instructions or `--prompt-file` for a prompt file; `--repo` defaults to the current directory and `--run-dir` defaults to a fresh private directory under `~/.local/state/deliver-tickets/runs/`. Omit `-- ...` to inherit `~/.codex/config.toml`, or pass authorized coordinator overrides after `--`. Because Codex `workspace-write` blocks `.git/` worktree operations and AGY conversation persistence under `~/.gemini/antigravity-cli/conversations/`, unattended host coordinator runs that create worktrees and invoke AGY require explicit `danger-full-access` and `approval_policy="never"` authorization (either in `~/.codex/config.toml` or after `--`).
 
 ```sh
-caffeinate -i python3 scripts/deliver-loop.py \
-  --repo "$repo_path" \
-  --prompt-file "$prompt_file" \
+caffeinate -i python3 "$skill_dir/scripts/deliver-loop.py" \
   --wait 20m \
   --max-wait 6h \
-  -- -m gpt-6.2-sol -c 'model_reasoning_effort="high"' \
-     -s danger-full-access -c 'approval_policy="never"'
+  --prompt 'Use $deliver-tickets to deliver TICKET-07 locally.'
 ```
 
 The wrapper requires a fresh `--run-dir` outside the repository (rejecting existing or in-repo directories before creating files), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). `--max-wait` defines the wall-clock window from the first quota hit during which auto-resume is allowed for that run (preserved across `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Exit codes: `0` done, `1` error or missing stop signal, `2` human decision required, `3` auto-resume wall-clock window exhausted.

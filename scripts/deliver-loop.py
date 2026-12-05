@@ -478,11 +478,12 @@ def default_runner(command, cwd, prompt_text, events_path, stderr_path):
 def run_loop(
     *,
     repo,
-    prompt_file,
     run_dir,
     wait_seconds,
     max_wait_seconds,
     job_wait_timeout,
+    prompt_file=None,
+    prompt_text=None,
     codex_bin="codex",
     raw_codex_flags=(),
     runner=default_runner,
@@ -494,12 +495,19 @@ def run_loop(
 ):
     if not repo.is_dir():
         raise ValueError(f"Repository path is not a directory: {repo}")
-    if not prompt_file.is_file():
-        raise ValueError(f"Prompt file not found: {prompt_file}")
+    if (prompt_file is None) == (prompt_text is None):
+        raise ValueError("Provide exactly one of --prompt or --prompt-file.")
+    if prompt_file is not None:
+        if not prompt_file.is_file():
+            raise ValueError(f"Prompt file not found: {prompt_file}")
+        base_prompt = prompt_file.read_text(encoding="utf-8")
+    else:
+        base_prompt = prompt_text
+    if not isinstance(base_prompt, str) or not base_prompt.strip():
+        raise ValueError("Prompt must be non-empty.")
 
     exec_flags, resume_flags = prepare_codex_flags(raw_codex_flags)
     validate_run_dir_outside_repo(run_dir, repo)
-    base_prompt = prompt_file.read_text(encoding="utf-8")
 
     # Exclusively create a fresh run_dir before any chmod, write, or unlink.
     run_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -524,6 +532,8 @@ def run_loop(
         else:
             print(f"[deliver-loop] {message}", file=sys.stderr, flush=True)
 
+    log(f"run_dir: {run_dir}")
+
     session_id = None
     attempt = 0
     first_quota_at = None
@@ -541,7 +551,7 @@ def run_loop(
             {
                 "status": status,
                 "repo": str(repo),
-                "prompt_file": str(prompt_file),
+                "prompt_file": str(prompt_file) if prompt_file is not None else None,
                 "run_dir": str(run_dir),
                 "session_id": session_id,
                 "attempt": attempt,
@@ -780,8 +790,15 @@ def default_run_dir():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, required=True, help="Target repository directory")
-    parser.add_argument("--prompt-file", type=Path, required=True, help="Initial delivery prompt file")
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Target repository directory (default: current directory)",
+    )
+    prompt_group = parser.add_mutually_exclusive_group(required=True)
+    prompt_group.add_argument("--prompt", dest="prompt_text", default=None, help="Initial delivery prompt text")
+    prompt_group.add_argument("--prompt-file", type=Path, default=None, help="Initial delivery prompt file")
     parser.add_argument("--run-dir", type=Path, default=None, help="Fresh private state directory outside repo")
     parser.add_argument("--wait", default="20m", help="Quota wait interval (default: 20m)")
     parser.add_argument(
@@ -806,7 +823,8 @@ def main(argv=None):
         run_dir = (args.run_dir or default_run_dir()).resolve()
         outcome = run_loop(
             repo=args.repo.resolve(),
-            prompt_file=args.prompt_file.resolve(),
+            prompt_file=args.prompt_file.resolve() if args.prompt_file is not None else None,
+            prompt_text=args.prompt_text,
             run_dir=run_dir,
             wait_seconds=wait_seconds,
             max_wait_seconds=max_wait_seconds,
