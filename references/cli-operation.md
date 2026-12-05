@@ -77,6 +77,22 @@ python3 "$skill_dir/scripts/codex-job.py" wait "$job_dir" --timeout 1800
 
 Choose the permission arguments for the assigned role. The helper adds Codex JSONL and output-file flags. It passes the prompt on stdin, stores `events.jsonl`, `stderr.log`, and `summary.txt` where available, and publishes one small `result.json`. Read the summary after success. On failure, read a bounded log excerpt to classify quota or another cause. On a wait timeout, check the existing job before restarting. The timeout limits the wait and leaves the worker running.
 
+### Unattended quota wait loop
+
+For overnight runs across 5-hour quota windows, run the host Codex coordinator under `scripts/deliver-loop.py` inside `tmux` with `caffeinate -i`. Pass the authorized coordinator flags after `--`. Because Codex `workspace-write` blocks `.git/` worktree operations and AGY conversation persistence under `~/.gemini/antigravity-cli/conversations/`, unattended host coordinator runs that create worktrees and invoke AGY require explicit `-s danger-full-access -c 'approval_policy="never"'` authorization.
+
+```sh
+caffeinate -i python3 scripts/deliver-loop.py \
+  --repo "$repo_path" \
+  --prompt-file "$prompt_file" \
+  --wait 20m \
+  --max-wait 6h \
+  -- -m gpt-6.2-sol -c 'model_reasoning_effort="high"' \
+     -s danger-full-access -c 'approval_policy="never"'
+```
+
+The wrapper keeps a single Codex coordinator `session_id`, rejects flags unsupported by `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). Use `wait_job` only for detached jobs that have a result publisher writing an exclusive `result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Exit codes: `0` done, `1` error or missing stop signal, `2` human decision required, `3` 6-hour wall-clock wait budget exhausted.
+
 ## Context and usage
 
 - For a measured trial on a long Codex Sol job, use `-c model_auto_compact_token_limit=245000` on new and resumed runs of the measured implementation. Record the setting and observe the peak active context, cache usage, and rework before adopting it as a persistent preference. The setting is a compaction trigger and an incoming result can cross it.

@@ -1,6 +1,6 @@
 # `deliver-tickets` 5 小时限额自动拉起设计方案
 
-- **状态**：修订稿（v3，已吸收两轮评审意见，待执行 7.1 实测后实现）
+- **状态**：已定稿（v4，已纳入 7.1 本机实测结论与评审决策，进入一期实现）
 - **基线提交**：`main` (`ccc0218`)
 - **适用范围**：宿主机夜间/无人值守执行 `deliver-tickets` 单票或连续多票交付；不改变白天手动触发交互式使用的行为。
 
@@ -21,7 +21,7 @@
 ### 1.3 明确的非目标（一期刻意砍掉的范围）
 以下能力**一期明确不做**，避免引入状态复杂性与并发隐患：
 - **不做**精确重置时间/时区字符串解析（固定 20 分钟探测间隔已满足需求）。
-- **不做**一期 AGY 夜间主控（不加 `--coordinator codex|agy`）与 `codex-job.py serve` 队列守护进程。
+- **不做**一期 AGY 夜间主控（不加 `--coordinator codex|agy`）、`codex-job.py serve` 队列守护进程，以及一期 AGY 结果发布器（`agy-job.py`；一期 `wait_job` 仅覆盖已有结果发布方的 job，AGY 仍由 Codex 主控同步调用）。
 - **不做** `handoff_continue` 自动换新会话与会话失效后自动重建（沿用同一主控即可推进多票；会话失效直接停机交人，避免新主控丢失原授权边界或读到陈旧交接指针）。
 - **不做** `--resume-run` 宿主机重启自动接管（避免引入运行目录互斥锁及重启后恢复 `wait_job` 导致重复派工的复杂度；`state.json` 仅作只读现场记录，宿主机重启由人工接手）。
 - **不做**外部数据库、常驻守护框架、Web UI 面板、多账号轮换或通知网关 SDK。
@@ -38,7 +38,7 @@
 | **P1** | **双断电点：主控与子执行器都可能撞 5 小时限额** | 主控（Codex 会话）与对立子执行器（AGY 实现/只读评审）各自维护独立 5 小时窗口，**任何一方**撞限额都会导致整条流程停摆。 |
 | **P2** | **子执行器撞限额或长耗时运行，不能在主控工具调用内死等，且 AGY 缺少结果发布方** | ① 5 小时等待远超主控工具超时；② 后台 worker 等待超时后可能仍在运行（见 `references/cli-operation.md`），盲目重派会导致同一票并发冲突；③ 现有 `codex-job.py` 仅为 Codex 原子发布 `result.json`，直调 AGY 只输出事件流，若原主控退出后无独立本地进程收取 AGY 终态并原子发布，宿主机等待方将一直等到超时。 |
 | **P3** | **停机信号、退出码、终态与错误源的判定存在误判风险** | 仅看 `stop.json` 会把“写完 `done` 后被中断”误报完成；仅看退出码会把“子执行器限额后主控体面停机”误判完成；扫摘要/评审正文会把接口 `429` 误当限额；首次启动未产生 `session_id` 或同一轮中途 503 后最终报会话失效时，错误归因会导致无效盲等或错误重试。 |
-| **P4** | **主控权限边界与宿主机直调受限 AGY 的实测待确认** | 现有协议规定全权限仅限获授权的实现调用，独立评审必须只读；主控不应默认获得 `danger-full-access`。夜间宿主机 Codex 主控在预期权限下能否写运行目录、直调受限只读 AGY、以及其拉起的本地后台进程在主控退出后能否继续存活发布终态，均需先实测。 |
+| **P4** | **主控权限边界与 `codex-cli 0.174.0` 参数不对称（已实测定位）** | 本机实测（`codex-cli 0.174.0` + `agy 1.5.24`）证实：① `workspace-write` 下 `.git/` 只读导致 `git worktree add` 失败，且 AGY 写 `~/.gemini/antigravity-cli/conversations/` 被拒导致会话无法持久化续跑，夜间主控需显式授权 `danger-full-access`；② `codex exec resume` 缺少 `-s`/`--add-dir`/`-C`/`-p`/`--approve-for-me`，若启动时不校验转换会在半夜首次 `resume` 崩溃。 |
 | **P5** | **6 小时预算封顶、503 穿插计数与 macOS 休眠漂移** | ① 预算若只在睡前检查，临近截止点遇 `503` 或睡满剩余秒数后仍会超时启动主控；② 穿插在限额间的 `503` 不应刷新 6 小时预算，但明确限额后应清零连续 `503` 计数；③ macOS 夜间休眠可能使单调时钟漂移或唤醒晚于截止点。 |
 | **P6** | **多票连续交付缺少统一的运行级停机信号位置** | `handoff.json` 按票位于各自 task worktree 的忽略目录内（建 worktree 前尚不存在）。外层脚本需要仓库外固定位置读写当次运行的状态与停机信号。 |
 
@@ -133,7 +133,7 @@ flowchart TD
    - **前置检查**：若尚未持有确切 `session_id`（例如首次 `exec` 在 `thread.started` 前即失败）→ **立刻停机（退出码 `1`）**，绝不进入盲等；
    - **诊断来源限定**：优先读取本轮 JSONL 中的**最终失败事件**（末条 `turn.failed` 的 `error`，其次紧随其后的末条 `type == "error"` 事件）；仅当 JSONL 无任何结构化失败事件时，才回退检查 CLI 自身 `stderr.log` 的有界末尾诊断行。**严禁扫描** `summary.txt`、assistant 文本、工具输出或评审正文。
    - **最终失败原因优先级**：
-     1. **硬错 / 明确会话失效优先停机**：若最终失败原因命中明确不可恢复错误（如 `session not found`、`thread not found`、`invalid_api_key`、`unknown option` / 参数错）→ **无条件立即停机（退出码 `1`）**，即使该轮中途日志曾出现过 `503`；
+     1. **硬错 / 明确会话失效优先停机**：若最终失败原因命中明确不可恢复错误（如 `no rollout found for thread id`、`thread/resume failed`、`session not found`、`thread not found`、`invalid_api_key`、`unexpected argument` / 参数错）→ **无条件立即停机（退出码 `1`）**，即使该轮中途日志曾出现过 `503`；
      2. **明确配额限额**：命中 Codex 配额错误（`usage_limit_exceeded`、`You've hit your usage limit`、`rate limit reached`、`Rate limit exceeded`、`429 Too Many Requests`、`insufficient_quota`、`quota exceeded`）→ 清零连续瞬态错误计数，进入/沿用 6 小时墙钟预算；
      3. **明确瞬态错误**：仅当**最终失败原因**本身为瞬态错误（`API Error: 529`、`502`、`503`、`504`、`MODEL_CAPACITY_EXHAUSTED`、`Selected model is at capacity`、`overloaded_error`、`ECONNRESET`、`stream disconnected`）→ 连续瞬态计数 `+1`（上限 3 次，退避 `30s → 60s → 120s`），**且受当前 6 小时墙钟预算约束**；
      4. **其他 / 证据不足** → 立即停机（退出码 `1`）。
@@ -146,22 +146,23 @@ flowchart TD
 
 1. **启动命令示例**：
    ```sh
-   # 在 tmux 中运行；-- 之后透传实际获授权的主控模型与权限参数（不默认写死 danger-full-access）
+   # 在 tmux 中运行；-- 之后显式透传已授权的主控模型与权限参数（实测夜间主控需 danger-full-access）
    caffeinate -i python3 scripts/deliver-loop.py \
      --repo /abs/path/to/target-repo \
      --prompt-file /abs/path/to/task-brief.md \
      --wait 20m \
      --max-wait 6h \
-     -- -m gpt-6.2-sol -c 'model_reasoning_effort="high"' <authorized_coordinator_flags>
+     -- -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s danger-full-access -c 'approval_policy="never"'
    ```
    最小参数集合（已移除 `--coordinator` 与 `--resume-run`）：
-   - `--repo <path>`：目标项目仓库路径（主控启动的 `cwd`）。
+   - `--repo <path>`：目标项目仓库路径（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
    - `--prompt-file <path>`：初始交付指令（含 `$deliver-tickets`、授权票据清单与边界）。
    - `--run-dir <path>`：私有运行目录（默认 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/`，权限 `0700`，位于仓库外；`state.json` 仅作只读现场记录供排查/人工接手）。
    - `--wait <duration>`：限额探测间隔，默认 `20m`（支持 `s`/`m`/`h`）。
    - `--max-wait <duration>`：单次连续限额受阻的墙钟预算上限，默认 `6h`。
    - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件上限，默认 `2h`。
-   - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数（续跑时自动将 `-s`/`--sandbox` 转为 `-c 'sandbox_mode="..."'`）。
+   - `--codex-bin <path>`：Codex 可执行文件路径，默认 `codex`（便于无副作用本地演练与测试）。
+   - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数。**启动时即完成 `resume` 兼容性校验与映射**：`-s`/`--sandbox` 映射为 `-c sandbox_mode="..."`，`--add-dir` 映射为 `-c sandbox_workspace_write.writable_roots=[...]`；对 `exec resume` 不支持的参数（`-C`/`--cd`、`-p`/`--profile`、`--approve-for-me`、`--last`、`--all`）或脚本自管参数（`--json`、`-o`）**启动瞬间报错退出**，避免首轮正常、半夜首次 `resume` 才崩溃。
 
 2. **6 小时墙钟预算的双重门禁与连击数隔离**：
    - **预算启动**：本轮连续受阻首次触发明确限额时记录 `budget_deadline = time.time() + max_wait`（默认 `6h`）。
@@ -187,7 +188,7 @@ flowchart TD
 | `wait_job` | `cli_ok == true`、持有 `session_id`、且目标 job **具备独立结果发布方** | `result_path`（本轮专属绝对路径，且已登记在本票 `handoff.json`）、`summary` | 保留原 `session_id`，宿主机本地轮询等待 `result_path` 出现后再 `resume` 原主控先读取原结果（超时报 `1`） | 循环（超时 `1`） |
 
 **`wait_job` 的严格准入约束（解决 P2）**：
-1. **必须有结果发布方**：仅对通过结果发布器运行、会在完成/失败后原子落盘 `result_path` 的后台 job 启用 `wait_job`（例如经 `codex-job.py` 发布的 Codex job；AGY job 须经 7.1 实测确认存在可脱离主控存活并原子发布终态的本地进程后方可纳入，否则一期不对直调 AGY 使用 `wait_job`）。
+1. **必须有结果发布方（一期选项 1）**：仅对已有结果发布器、会在完成/失败后原子落盘 `result_path` 的后台 job 启用 `wait_job`（如经 `codex-job.py` 发布的 Codex job）。一期**不新增 AGY 结果发布器**，AGY 评审/实现仍由 Codex 主控同步调用（若未来扩展 AGY 发布器，需注意本机实测 `agy 1.5.24` 终态状态位于嵌套字段 `ev["result"]["status"] == "SUCCESS"`）。
 2. **本轮专属路径防脏读**：`result_path` 必须是本次派工新建的专属文件路径（且写入该票 `handoff.json`），避免误读上一轮残留下来的 `result.json`；在 `wait_job` 开始等待前若该文件尚未出现则正常轮询，若已存在说明在主控写出 `stop.json` 期间恰好完成，直接 `resume` 原主控读取该结果即可。
 
 ---
@@ -220,12 +221,11 @@ flowchart TD
 
 ## 7. 实施前前置验证与测试计划
 
-### 7.1 实施前本机实测（先验证再动代码，决定实现范围）
-1. **预期权限下的主控连通性探测**：使用计划实际部署的 Codex 主控权限（非默认 `danger-full-access`）运行 `codex exec`，确认：① 可向 `<run-dir>/stop.json` 与 worktree 忽略目录的 `handoff.json` 写入；② 可调用受限只读 `agy` 完成一次极小只读请求；③ 可拉起获授权的实现 CLI。若失败，先定位失败方向与权限原因。
-2. **AGY 后台 job 跨主控发布实测（决定 `wait_job` 对 AGY 的适用性）**：在预期权限下，由 Codex 主控拉起一个延迟数秒结束的本地进程去执行受限只读 AGY、收取 `stream-json` 终态与退出码并原子发布到专属 `result.json`，随后让原 Codex 主控提前退出，实测确认**该本地进程是否仍能存活并把本次 AGY 终态与退出码原子落盘回宿主机**。
-   - 若能存活发布：评估是否补一个极薄 AGY 发布 helper，使 AGY 长耗时 job 也可安全使用 `wait_job`；
-   - 若随主控退出被清理：明确一期 `wait_job` 不覆盖 AGY 直调路径，避免夜间等待 2 小时超时。
-3. **Codex 真实限额事件格式核对**：核对本机 Codex CLI 0.173.0 撞限额时的 JSONL `turn.failed` / `error` 结构与 `stderr` 输出。
+### 7.1 本机前置实测结论（已于 2026-12-05 完成验证）
+在独立合成测试目录 `/Users/ocean/code/tmp/cross-model-delivery.0zV5MlCz/quota-resume-probe/` 使用 `codex-cli 0.174.0` 与 `agy 1.5.24` 完成实测，关键结论如下：
+1. **主控权限边界**：`workspace-write`（即便开启 `network_access=true`）仍会阻止 `git worktree add`（`.git/` 写保护）与 AGY 持久化会话文件（`~/.gemini/antigravity-cli/conversations/*.db` 写入被拒）。夜间宿主机 Codex 主控需显式授权 `-s danger-full-access -c 'approval_policy="never"'`（已获用户确认）；独立只读评审仍按原协议通过子进程约束与前后 Git 干净检查保障。
+2. **跨主控后台进程存活与 AGY 格式**：`danger-full-access` 下 Codex 建 worktree、写 `stop.json` 并用 `start_new_session=True` 拉起的本地 AGY 发布进程在 Codex 提前退出 12 秒后仍成功存活、持久化 `.db` 并原子发布 `result.json`，原 Codex 会话随后 `resume` 成功读回 `conversation_id` 并写出 `stop.json (done)`。实测 `agy 1.5.24` 终态状态位于 `ev["result"]["status"] == "SUCCESS"`；经评审确认一期采用最克制选项 1，不新增 AGY 发布器。
+3. **`codex-cli 0.174.0` 参数与报错实测**：确认 `exec resume` 缺少 `-s`/`--add-dir`/`-C`/`-p`/`--approve-for-me`；无效会话 ID 时 JSONL 为空、`stderr` 输出 `Error: thread/resume: thread/resume failed: no rollout found for thread id <uuid> (code -32600)`。以上均已并入 4.2 / 4.3 规则。
 
 ### 7.2 自动化单元测试（纯本地 mock，零真实配额消耗）
 沿用 `python3 -B -m unittest discover -s tests -v`，为 `scripts/deliver-loop.py` 优先覆盖以下 **6 类核心反例与边界**：
@@ -248,8 +248,9 @@ flowchart TD
 
 ---
 
-## 8. 现状与下一步
+## 8. 定稿结论
 
-本 v3 方案已收敛全部 3 项 P1 正确性问题并删除 `handoff_continue` 与 `--resume-run`，一期范围收窄为**单一宿主机 Codex 主控看护脚本（~150 行）**。
-
-**下一步**：先执行 **7.1 节的本机实测**（预期权限下的 Codex→AGY 连通性 + 主控退出后 AGY 本地进程能否存活并原子发布终态），根据实测结果定清主控权限前提与 `wait_job` 覆盖范围后，再进入实现。
+本 v4 方案已结合 7.1 本机实测与两轮评审决策定稿：
+- 夜间宿主机 Codex 主控经用户显式授权使用 `-s danger-full-access -c 'approval_policy="never"'`（透传参数，脚本启动时即完成 `exec resume` 兼容性校验与转换）；
+- 一期采用最克制选项 1，不新增 AGY 结果发布器，`wait_job` 仅覆盖已有结果发布方的 job；
+- 严格执行 5 条判定优先级、6 小时墙钟预算双门禁、独立 `503` 连击计数与真实 `codex-cli 0.174.0` 会话失效错误识别。
