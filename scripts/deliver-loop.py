@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -388,6 +389,62 @@ def verify_pending_job_in_handoff(handoff_path, result_path):
     return None
 
 
+def build_resume_command(repo, session_id):
+    if not session_id:
+        return None
+    return f"cd {shlex.quote(str(repo))} && codex resume {shlex.quote(session_id)}"
+
+
+def format_start_banner(repo, run_dir, state_path, prompt_path, attempts_dir):
+    return "\n".join(
+        [
+            "started",
+            f"  repo:      {repo}",
+            f"  run_dir:   {run_dir}",
+            f"  state:     {state_path}",
+            f"  prompt:    {prompt_path}",
+            f"  attempts:  {attempts_dir}",
+        ]
+    )
+
+
+def format_finish_summary(
+    *,
+    status,
+    exit_code,
+    reason,
+    repo,
+    run_dir,
+    state_path,
+    handoff,
+    session_id,
+    resume_command,
+    last_files,
+):
+    bar = "-" * 72
+    lines = [
+        bar,
+        f"[deliver-loop] finished: {status} (exit={exit_code})",
+        f"  reason:    {reason}",
+        f"  repo:      {repo}",
+        f"  run_dir:   {run_dir}",
+        f"  state:     {state_path}",
+    ]
+    if handoff:
+        lines.append(f"  handoff:   {handoff}")
+    for label, path in last_files:
+        if path is not None and path.is_file():
+            lines.append(f"  {label + ':':10} {path}")
+    if session_id:
+        lines.append(f"  session:   {session_id}")
+    if resume_command:
+        lines.append("")
+        lines.append("Resume interactively:")
+        lines.append(f"  {resume_command}")
+    lines.append(bar)
+    return "\n".join(lines)
+
+
 def write_json_atomic(path, payload):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -523,8 +580,9 @@ def run_loop(
 
     stop_path = run_dir / "stop.json"
     state_path = run_dir / "state.json"
+    prompt_path = run_dir / "prompt.txt"
     initial_prompt = build_initial_prompt(base_prompt, stop_path)
-    (run_dir / "prompt.txt").write_text(initial_prompt, encoding="utf-8")
+    prompt_path.write_text(initial_prompt, encoding="utf-8")
 
     def log(message):
         if log_fn is not None:
@@ -532,7 +590,13 @@ def run_loop(
         else:
             print(f"[deliver-loop] {message}", file=sys.stderr, flush=True)
 
-    log(f"run_dir: {run_dir}")
+    def log_raw(block):
+        if log_fn is not None:
+            log_fn(block)
+        else:
+            print(block, file=sys.stderr, flush=True)
+
+    log(format_start_banner(repo, run_dir, state_path, prompt_path, attempts_dir))
 
     session_id = None
     attempt = 0
@@ -544,6 +608,10 @@ def run_loop(
     last_outcome = None
     last_handoff = None
     last_result_path = None
+    last_events_path = None
+    last_stderr_path = None
+    last_summary_path = None
+    last_stop_archive = None
 
     def persist(status, exit_code=None, reason=None):
         write_json_atomic(
@@ -553,7 +621,9 @@ def run_loop(
                 "repo": str(repo),
                 "prompt_file": str(prompt_file) if prompt_file is not None else None,
                 "run_dir": str(run_dir),
+                "state_file": str(state_path),
                 "session_id": session_id,
+                "resume_command": build_resume_command(repo, session_id),
                 "attempt": attempt,
                 "first_quota_at": first_quota_at,
                 "budget_deadline": budget_deadline,
@@ -561,6 +631,9 @@ def run_loop(
                 "last_outcome": last_outcome,
                 "last_handoff": last_handoff,
                 "last_result_path": last_result_path,
+                "last_events_file": str(last_events_path) if last_events_path is not None else None,
+                "last_stderr_file": str(last_stderr_path) if last_stderr_path is not None else None,
+                "last_summary_file": str(last_summary_path) if last_summary_path is not None else None,
                 "exit_code": exit_code,
                 "reason": reason,
                 "updated_at": now_fn(),
@@ -568,18 +641,41 @@ def run_loop(
         )
 
     def finish(exit_code, status, reason):
+        resume_cmd = build_resume_command(repo, session_id)
         persist(status, exit_code=exit_code, reason=reason)
-        log(f"stop ({status}, exit={exit_code}): {reason}")
+        log_raw(
+            format_finish_summary(
+                status=status,
+                exit_code=exit_code,
+                reason=reason,
+                repo=repo,
+                run_dir=run_dir,
+                state_path=state_path,
+                handoff=last_handoff,
+                session_id=session_id,
+                resume_command=resume_cmd,
+                last_files=(
+                    ("summary", last_summary_path),
+                    ("events", last_events_path),
+                    ("stderr", last_stderr_path),
+                    ("stop", last_stop_archive),
+                ),
+            )
+        )
         return {
             "exit_code": exit_code,
             "status": status,
             "reason": reason,
             "session_id": session_id,
+            "resume_command": resume_cmd,
+            "handoff": last_handoff,
             "attempts": attempt,
             "run_dir": str(run_dir),
+            "state_file": str(state_path),
         }
 
-    while True:
+    try:
+      while True:
         if budget_deadline is not None and now_fn() >= budget_deadline:
             return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
 
@@ -591,6 +687,10 @@ def run_loop(
         events_path = attempts_dir / f"{prefix}-events.jsonl"
         stderr_path = attempts_dir / f"{prefix}-stderr.log"
         summary_path = attempts_dir / f"{prefix}-summary.txt"
+        last_events_path = events_path
+        last_stderr_path = stderr_path
+        last_summary_path = summary_path
+        last_stop_archive = None
 
         if session_id is None:
             command = [
@@ -617,14 +717,17 @@ def run_loop(
 
         persist("running")
         log(
-            f"attempt {attempt}: {'exec' if session_id is None else f'resume {session_id}'}"
+            f"attempt {attempt}: {'exec' if session_id is None else f'resume {session_id}'} "
+            f"(events: {events_path})"
         )
         proc_rc = runner(command, repo, next_prompt, events_path, stderr_path)
         parsed = parse_events(events_path)
 
         stop, stop_err = read_stop_signal(stop_path)
         if stop_path.is_file():
-            stop_path.rename(attempts_dir / f"{prefix}-stop.json")
+            archived_stop = attempts_dir / f"{prefix}-stop.json"
+            stop_path.rename(archived_stop)
+            last_stop_archive = archived_stop
 
         if parsed["thread_id"]:
             if session_id is None:
@@ -781,6 +884,8 @@ def run_loop(
             f"Unrecoverable coordinator failure ({category}, exit={proc_rc}, "
             f"terminal={parsed['terminal_event']}). See {stderr_path}",
         )
+    except KeyboardInterrupt:
+        return finish(130, "interrupted", "Interrupted by signal.")
 
 
 def default_run_dir():

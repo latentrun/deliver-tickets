@@ -870,10 +870,76 @@ class DeliverLoopTest(unittest.TestCase):
             log_fn=logs.append,
         )
         self.assertEqual(result["exit_code"], 0)
-        self.assertIn(f"run_dir: {run_dir}", logs[0])
+        self.assertIn(str(run_dir), logs[0])
+        self.assertIn(str(run_dir / "state.json"), logs[0])
+        self.assertIn(str(run_dir / "attempts"), logs[0])
+        expected_resume = f"cd {self.repo} && codex resume sid-inline"
+        self.assertEqual(result["resume_command"], expected_resume)
+        self.assertIn("Resume interactively:", logs[-1])
+        self.assertIn(f"  {expected_resume}", logs[-1])
+        self.assertIn(str(run_dir / "attempts" / "001-events.jsonl"), logs[-1])
         state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
         self.assertIsNone(state["prompt_file"])
+        self.assertEqual(state["resume_command"], expected_resume)
         self.assertIn("Deliver TICKET-07 inline.", (run_dir / "prompt.txt").read_text(encoding="utf-8"))
+
+    def test_finish_summary_quotes_paths_with_spaces_and_handles_interrupt(self):
+        spaced_repo = self.root / "my repo"
+        spaced_repo.mkdir()
+        run_dir = self.next_run_dir()
+        logs = []
+
+        # First capture session_id via attempt 1 quota_wait, then interrupt during sleep
+        clock = FakeClock()
+
+        def interrupt_on_sleep(_seconds):
+            raise KeyboardInterrupt()
+
+        clock.sleep = interrupt_on_sleep
+        stop_path = run_dir / "stop.json"
+
+        def quota_then_sleep_runner(command, cwd, prompt_text, events_path, stderr_path):
+            events_path.write_text(
+                json.dumps({"type": "thread.started", "thread_id": "sid-int"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+                encoding="utf-8",
+            )
+            stderr_path.write_text("", encoding="utf-8")
+            stop_path.write_text(
+                json.dumps(
+                    {
+                        "outcome": "quota_wait",
+                        "handoff": str(spaced_repo / ".deliver-tickets" / "07" / "handoff.json"),
+                        "summary": "Waiting on quota",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0
+
+        result = LOOP.run_loop(
+            repo=spaced_repo,
+            prompt_text="Deliver 07",
+            run_dir=run_dir,
+            wait_seconds=60.0,
+            max_wait_seconds=600.0,
+            job_wait_timeout=60.0,
+            runner=quota_then_sleep_runner,
+            now_fn=clock.now,
+            sleep_fn=clock.sleep,
+            log_fn=logs.append,
+        )
+        self.assertEqual(result["exit_code"], 130)
+        self.assertEqual(result["status"], "interrupted")
+        expected_cmd = f"cd '{spaced_repo}' && codex resume sid-int"
+        self.assertEqual(result["resume_command"], expected_cmd)
+        self.assertIn(f"  {expected_cmd}", logs[-1])
+        self.assertIn(str(spaced_repo / ".deliver-tickets" / "07" / "handoff.json"), logs[-1])
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "interrupted")
+        self.assertEqual(state["resume_command"], expected_cmd)
 
     def test_prompt_validation_rejects_empty_both_or_neither(self):
         empty_file = self.root / "empty.md"
