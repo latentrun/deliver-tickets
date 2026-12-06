@@ -66,7 +66,12 @@ Use the bridge when AGY can wait on a local file but cannot run Codex in its own
 From the skill directory, choose a fresh private job directory accessible to both processes. The launcher creates it if missing. Give the trusted launcher the authorized worktree and prompt file. Pass the approved role flags after those paths. For resume, place `resume` first in the flags and include the exact session ID.
 
 ```sh
-# Trusted host terminal
+# Detached background start (recommended when the coordinator yields via wait_job)
+python3 scripts/codex-job.py start "$job_dir" "$task_worktree" "$prompt_file" \
+  -m gpt-6.2-sol -c 'model_reasoning_effort="high"' \
+  -s read-only -c 'approval_policy="never"'
+
+# Foreground trusted host terminal
 python3 scripts/codex-job.py run "$job_dir" "$task_worktree" "$prompt_file" \
   -m gpt-6.2-sol -c 'model_reasoning_effort="high"' \
   -s read-only -c 'approval_policy="never"'
@@ -75,7 +80,7 @@ python3 scripts/codex-job.py run "$job_dir" "$task_worktree" "$prompt_file" \
 python3 "$skill_dir/scripts/codex-job.py" wait "$job_dir" --timeout 1800
 ```
 
-Choose the permission arguments for the assigned role. The helper adds Codex JSONL and output-file flags. It passes the prompt on stdin, stores `events.jsonl`, `stderr.log`, and `summary.txt` where available, and publishes one small `result.json`. Read the summary after success. On failure, read a bounded log excerpt to classify quota or another cause. On a wait timeout, check the existing job before restarting. The timeout limits the wait and leaves the worker running.
+Choose the permission arguments for the assigned role. `start` spawns `run` in a new POSIX session (`start_new_session=True`), stores `publisher.json` with the detached publisher PID, and returns `{"status":"started","pid":...,"result_path":...}` immediately so parent process-group cleanup cannot kill the worker. Never start background workers with bare shell `nohup ... &` (which keeps the child in the caller's process group). `run` also calls best-effort `os.setsid()` and writes `publisher.json` before invoking Codex. The helper adds Codex JSONL and output-file flags, passes the prompt on stdin, stores `events.jsonl`, `stderr.log`, and `summary.txt` where available, and publishes one small `result.json`. `wait` returns `job_exited` immediately if the recorded publisher exits without writing `result.json`. Read the summary after success. On failure, read a bounded log excerpt to classify quota or another cause. On a wait timeout, check the existing job before restarting. The timeout limits the wait and leaves the worker running.
 
 ### Unattended quota wait loop
 
@@ -88,7 +93,7 @@ caffeinate -i python3 "$skill_dir/scripts/deliver-loop.py" \
   --prompt 'Use $deliver-tickets to deliver TICKET-07 locally.'
 ```
 
-The wrapper requires a fresh `--run-dir` outside the repository (rejecting existing or in-repo directories before creating files), prints the run directory, state/log paths, and a copy-ready interactive `codex resume` command with the coordinator's model and effort on exit (also saved in `state.json`), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). `--max-wait` defines the wall-clock window from the first quota hit during which auto-resume is allowed for that run (preserved across `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Exit codes: `0` done, `1` error or missing stop signal, `2` human decision required, `3` auto-resume wall-clock window exhausted.
+The wrapper requires a fresh `--run-dir` outside the repository (rejecting existing or in-repo directories before creating files), prints the run directory, state/log paths, and a copy-ready interactive `codex resume` command with the coordinator's model and effort on exit (also saved in `state.json`), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). `--max-wait` defines the wall-clock window from the first quota hit during which auto-resume is allowed for that run (preserved across `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Record the detached publisher `pid` in `pending_job.pid` (and `stop.json` `"pid"`), or rely on `codex-job.py`'s sibling `publisher.json`: if the publisher exits without writing `result.json`, `deliver-loop.py` stops immediately with `status="job_exited"` (exit `1`) instead of waiting until `--job-wait-timeout`. Exit codes: `0` done, `1` error, dead job, or missing stop signal, `2` human decision required, `3` auto-resume wall-clock window exhausted.
 
 ## Context and usage
 

@@ -5,11 +5,18 @@ import json
 import shlex
 import os
 from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "deliver-loop.py"
+CODEX_JOB_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "codex-job.py"
 SPEC = importlib.util.spec_from_file_location("deliver_loop", SCRIPT)
 LOOP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(LOOP)
@@ -43,7 +50,7 @@ class DeliverLoopTest(unittest.TestCase):
         self._run_seq += 1
         return self.root / f"run-dir-{self._run_seq}"
 
-    def write_handoff(self, name, *, result_path=None, job_status="running", status="blocked"):
+    def write_handoff(self, name, *, result_path=None, job_status="running", status="blocked", pid=None):
         handoff_dir = self.root / name
         handoff_dir.mkdir(parents=True, exist_ok=True)
         handoff_path = handoff_dir / "handoff.json"
@@ -58,6 +65,8 @@ class DeliverLoopTest(unittest.TestCase):
                 "status": job_status,
                 "result_path": str(result_path),
             }
+            if pid is not None:
+                record["pending_job"]["pid"] = pid
         handoff_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         return handoff_path
 
@@ -71,6 +80,7 @@ class DeliverLoopTest(unittest.TestCase):
         job_timeout=7200.0,
         clock=None,
         flags=(),
+        is_pid_alive_fn=None,
     ):
         clock = clock or FakeClock()
         run_dir = run_dir or self.next_run_dir()
@@ -119,6 +129,7 @@ class DeliverLoopTest(unittest.TestCase):
             sleep_fn=clock.sleep,
             poll_step=30.0,
             job_poll_step=5.0,
+            is_pid_alive_fn=is_pid_alive_fn or LOOP.is_pid_alive,
             log_fn=lambda _msg: None,
         )
         return result, calls, clock, run_dir
@@ -1045,6 +1056,389 @@ class DeliverLoopTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 LOOP.main(["--prompt", "inline", "--prompt-file", str(self.prompt)])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_wait_job_detects_dead_pid_immediately_without_waiting_for_timeout(self):
+        missing = self.root / "dead-pid-job" / "result.json"
+        handoff = self.write_handoff("TICKET-DEAD", result_path=missing, pid=88888)
+        result, calls, clock, run_dir = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-dead"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(missing),
+                        "pid": 88888,
+                        "summary": "Worker running",
+                    },
+                }
+            ],
+            job_timeout=7200.0,
+            is_pid_alive_fn=lambda pid: False,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_exited")
+        self.assertIn("88888", result["reason"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "job_exited")
+        self.assertEqual(state["last_job_pid"], 88888)
+
+    def test_wait_job_discovers_dead_pid_from_matching_publisher_json(self):
+        job_dir = self.root / "pub-job"
+        job_dir.mkdir()
+        missing = job_dir / "result.json"
+        (job_dir / "publisher.json").write_text(
+            json.dumps({"pid": 77777, "result_path": str(missing)}) + "\n",
+            encoding="utf-8",
+        )
+        handoff = self.write_handoff("TICKET-PUB", result_path=missing)
+        result, calls, clock, run_dir = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-pub"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(missing),
+                        "summary": "Worker running without explicit pid",
+                    },
+                }
+            ],
+            job_timeout=7200.0,
+            is_pid_alive_fn=lambda pid: pid != 77777,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_exited")
+        self.assertIn("77777", result["reason"])
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(len(calls), 1)
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["last_job_pid"], 77777)
+
+        # Mismatched result_path in publisher.json is ignored so unrelated PIDs cannot abort wait.
+        other_dir = self.root / "mismatch-pub"
+        other_dir.mkdir()
+        other_result = other_dir / "result.json"
+        (other_dir / "publisher.json").write_text(
+            json.dumps({"pid": 77777, "result_path": str(missing)}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(LOOP.read_publisher_pid(other_result))
+
+    def test_wait_job_publish_then_exit_race_still_resumes_cleanly(self):
+        job_dir = self.root / "race-job"
+        job_dir.mkdir()
+        job_result = job_dir / "result.json"
+        handoff = self.write_handoff("TICKET-RACE", result_path=job_result, pid=66666)
+
+        def publish_and_exit(_pid):
+            job_result.write_text(json.dumps({"status": "completed"}) + "\n", encoding="utf-8")
+            return False
+
+        result, calls, _, run_dir = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-race"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(job_result),
+                        "pid": 66666,
+                        "summary": "Worker about to finish",
+                    },
+                },
+                {
+                    "exit_code": 0,
+                    "events": [{"type": "turn.completed"}],
+                    "stop": {"outcome": "done", "summary": "Finished after race"},
+                },
+            ],
+            is_pid_alive_fn=publish_and_exit,
+        )
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(len(calls), 2)
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIsNone(state["last_job_pid"])
+
+    def test_wait_job_rejects_invalid_or_mismatched_pid(self):
+        missing = self.root / "bad-pid" / "result.json"
+        handoff_ok = self.write_handoff("TICKET-PID-OK", result_path=missing, pid=11111)
+        handoff_bad = self.write_handoff("TICKET-PID-BAD", result_path=missing, pid=True)
+
+        # Invalid stop.json pid (bool / 0 / string)
+        for bad_pid in (True, 0, -5, "123"):
+            with self.subTest(bad_stop_pid=bad_pid):
+                result, calls, _, _ = self.run_with_script(
+                    [
+                        {
+                            "exit_code": 0,
+                            "events": [
+                                {"type": "thread.started", "thread_id": "sid-bad"},
+                                {"type": "turn.completed"},
+                            ],
+                            "stop": {
+                                "outcome": "wait_job",
+                                "handoff": str(handoff_ok),
+                                "result_path": str(missing),
+                                "pid": bad_pid,
+                                "summary": "Bad pid",
+                            },
+                        }
+                    ]
+                )
+                self.assertEqual(result["exit_code"], 1)
+                self.assertEqual(result["status"], "missing_stop")
+                self.assertEqual(len(calls), 1)
+
+        # Mismatched stop.json pid vs handoff.json pending_job.pid
+        result, _, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-mm"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff_ok),
+                        "result_path": str(missing),
+                        "pid": 22222,
+                        "summary": "Mismatch pid",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertIn("does not match", result["reason"])
+
+        # Invalid handoff.json pending_job.pid
+        result2, _, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-hb"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff_bad),
+                        "result_path": str(missing),
+                        "summary": "Bad handoff pid",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(result2["exit_code"], 1)
+        self.assertIn("positive integer", result2["reason"])
+
+    def test_initial_prompt_requires_detached_start_and_forbids_nohup(self):
+        prompt = LOOP.build_initial_prompt("Deliver TICKET-14", self.root / "stop.json")
+        self.assertIn("codex-job.py start", prompt)
+        self.assertIn("start_new_session=True", prompt)
+        self.assertIn("nohup", prompt)
+
+    def test_simulation_end_to_end_detached_codex_job_completes(self):
+        bin_dir = self.root / "sim-bin"
+        bin_dir.mkdir()
+        job_dir = self.root / "sim-worker-job"
+        handoff_dir = self.root / "sim-handoff"
+        handoff_dir.mkdir()
+        worker_prompt = handoff_dir / "worker-prompt.txt"
+        worker_prompt.write_text("worker task\n", encoding="utf-8")
+        handoff_path = handoff_dir / "handoff.json"
+        run_dir = self.next_run_dir()
+        stop_path = run_dir / "stop.json"
+
+        # Fake `codex` binary that acts as BOTH coordinator (attempts 1 & 2) and worker.
+        fake_codex = bin_dir / "codex"
+        fake_codex.write_text(
+            f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+summary_path = Path(args[args.index("-o") + 1])
+prompt_text = sys.stdin.read()
+
+# Worker invocation (spawned by codex-job.py start)
+if "worker task" in prompt_text:
+    print(json.dumps({{"type": "thread.started", "thread_id": "worker-sid"}}), flush=True)
+    time.sleep(0.5)
+    summary_path.write_text("worker finished\\n", encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}), flush=True)
+    sys.exit(0)
+
+# Coordinator attempt 2 (resume after job result is ready)
+if "resume" in args:
+    result_data = json.loads(Path({str(job_dir / "result.json")!r}).read_text(encoding="utf-8"))
+    assert result_data["status"] == "completed", result_data
+    print(json.dumps({{"type": "thread.started", "thread_id": "coord-sid"}}), flush=True)
+    summary_path.write_text("coordinator finished\\n", encoding="utf-8")
+    Path({str(stop_path)!r}).write_text(
+        json.dumps({{"outcome": "done", "handoff": {str(handoff_path)!r}, "summary": "All done"}}),
+        encoding="utf-8",
+    )
+    print(json.dumps({{"type": "turn.completed"}}), flush=True)
+    sys.exit(0)
+
+# Coordinator attempt 1: start detached worker via codex-job.py start, record pid, and yield.
+print(json.dumps({{"type": "thread.started", "thread_id": "coord-sid"}}), flush=True)
+started_raw = subprocess.check_output(
+    [
+        sys.executable, "-B", {str(CODEX_JOB_SCRIPT)!r}, "start",
+        {str(job_dir)!r}, {str(self.repo)!r}, {str(worker_prompt)!r}, "-m", "fixture",
+    ],
+    text=True,
+)
+started = json.loads(started_raw)
+Path({str(handoff_path)!r}).write_text(
+    json.dumps({{
+        "task": {{"id": "SIM-14", "requirements": ["TICKET.md"]}},
+        "worktree": {str(self.repo)!r},
+        "phase": "implementation",
+        "status": "running",
+        "pending_job": {{"status": "running", "result_path": started["result_path"], "pid": started["pid"]}},
+    }}),
+    encoding="utf-8",
+)
+Path({str(stop_path)!r}).write_text(
+    json.dumps({{
+        "outcome": "wait_job",
+        "provider": "codex",
+        "handoff": {str(handoff_path)!r},
+        "result_path": started["result_path"],
+        "pid": started["pid"],
+        "summary": "Waiting for detached worker",
+    }}),
+    encoding="utf-8",
+)
+summary_path.write_text("yielded to wait_job\\n", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        orig_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{orig_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
+
+        result = LOOP.run_loop(
+            repo=self.repo,
+            prompt_text="Deliver SIM-14",
+            run_dir=run_dir,
+            wait_seconds=60.0,
+            max_wait_seconds=600.0,
+            job_wait_timeout=15.0,
+            codex_bin=str(fake_codex),
+            job_poll_step=0.1,
+            log_fn=lambda _msg: None,
+        )
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["session_id"], "coord-sid")
+        self.assertTrue((job_dir / "result.json").is_file())
+        self.assertTrue((job_dir / "publisher.json").is_file())
+
+    def test_simulation_end_to_end_killed_background_job_fails_fast(self):
+        job_dir = self.root / "sim-killed-job"
+        job_dir.mkdir(mode=0o700)
+        missing_result = job_dir / "result.json"
+        handoff_path = self.write_handoff("SIM-KILLED", result_path=missing_result)
+        run_dir = self.next_run_dir()
+        stop_path = run_dir / "stop.json"
+
+        # Spawn a real detached background sleeper that will never write result.json,
+        # record its PID in publisher.json, and SIGKILL it shortly after deliver-loop starts waiting.
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: sleeper.poll() is None and sleeper.kill())
+        (job_dir / "publisher.json").write_text(
+            json.dumps({"pid": sleeper.pid, "result_path": str(missing_result)}) + "\n",
+            encoding="utf-8",
+        )
+
+        def kill_after_short_delay():
+            time.sleep(0.25)
+            try:
+                os.kill(sleeper.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            sleeper.wait(timeout=5)
+
+        killer = threading.Thread(target=kill_after_short_delay, daemon=True)
+
+        def coordinator_runner(command, cwd, prompt_text, events_path, stderr_path):
+            events_path.write_text(
+                json.dumps({"type": "thread.started", "thread_id": "sid-killed"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+                encoding="utf-8",
+            )
+            stderr_path.write_text("", encoding="utf-8")
+            stop_path.write_text(
+                json.dumps(
+                    {
+                        "outcome": "wait_job",
+                        "provider": "codex",
+                        "handoff": str(handoff_path),
+                        "result_path": str(missing_result),
+                        "summary": "Waiting on job that will be SIGKILLed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            killer.start()
+            return 0
+
+        started_at = time.monotonic()
+        result = LOOP.run_loop(
+            repo=self.repo,
+            prompt_text="Deliver SIM-KILLED",
+            run_dir=run_dir,
+            wait_seconds=60.0,
+            max_wait_seconds=600.0,
+            job_wait_timeout=3600.0,
+            runner=coordinator_runner,
+            job_poll_step=0.1,
+            log_fn=lambda _msg: None,
+        )
+        elapsed = time.monotonic() - started_at
+        killer.join(timeout=5)
+
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_exited")
+        self.assertIn(str(sleeper.pid), result["reason"])
+        self.assertLess(elapsed, 5.0, f"Expected fast failure, took {elapsed:.2f}s")
+        self.assertIn("sid-killed", result["resume_command"])
+
+    def test_simulation_real_zombie_process_detected_as_dead(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(lambda: child.wait(timeout=5))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and LOOP.is_pid_alive(child.pid):
+            time.sleep(0.05)
+        self.assertFalse(LOOP.is_pid_alive(child.pid))
 
 
 if __name__ == "__main__":

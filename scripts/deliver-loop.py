@@ -201,13 +201,17 @@ def build_initial_prompt(base_prompt, stop_path):
         '   "provider": "codex" | "agy" | null,\n'
         '   "handoff": "/abs/path/to/handoff.json (required for wait_job)",\n'
         '   "result_path": "/abs/path/to/exclusive/result.json (required only for wait_job)",\n'
+        '   "pid": 12345 (optional detached publisher PID for wait_job liveness monitoring),\n'
         '   "summary": "one short sentence"}\n'
         "- Use 'done' only when all authorized tickets are complete and verified.\n"
         "- Use 'human_decision' for 2-round unresolved blockers, spec changes, or missing authorization.\n"
         "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json.\n"
         "- Use 'wait_job' ONLY when a detached job with a result publisher is still running AND its "
         "exclusive result_path is recorded under handoff.json's pending_job "
-        '({"status": "running", "result_path": "..."}).\n'
+        '({"status": "running", "result_path": "...", "pid": 12345}).\n'
+        "- Launch detached Codex jobs with scripts/codex-job.py start (or Python "
+        "subprocess.Popen(..., start_new_session=True) for non-Codex publishers); never launch "
+        "background jobs with shell 'nohup ... &'.\n"
     )
     return base_prompt.rstrip() + contract
 
@@ -332,6 +336,58 @@ def classify_failure(diag_text):
     return "unknown"
 
 
+def parse_pid(value, label):
+    if value is None:
+        return None, None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None, f"{label} must be a positive integer: {value!r}"
+    return value, None
+
+
+def read_publisher_pid(result_path):
+    publisher_path = result_path.parent / "publisher.json"
+    if not publisher_path.is_file():
+        return None
+    try:
+        data = json.loads(publisher_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid, err = parse_pid(data.get("pid"), "publisher.json pid")
+    if err is not None or pid is None:
+        return None
+    recorded = data.get("result_path")
+    if isinstance(recorded, str) and recorded.strip():
+        if Path(recorded).resolve() != result_path.resolve():
+            return None
+    return pid
+
+
+def is_pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError:
+        return False
+    except OSError:
+        return True
+    if not out:
+        return False
+    return not out.startswith("Z")
+
+
 def read_stop_signal(stop_path):
     if not stop_path.is_file():
         return None, None
@@ -358,29 +414,32 @@ def read_stop_signal(stop_path):
             return None, "wait_job requires result_path"
         if not Path(result_path).is_absolute():
             return None, f"wait_job result_path must be absolute: {result_path!r}"
+        _, pid_err = parse_pid(data.get("pid"), "wait_job pid")
+        if pid_err is not None:
+            return None, pid_err
     return data, None
 
 
-def verify_pending_job_in_handoff(handoff_path, result_path):
+def verify_pending_job_in_handoff(handoff_path, result_path, stop_pid=None):
     if not handoff_path.is_file():
-        return f"wait_job handoff file not found: {handoff_path}"
+        return f"wait_job handoff file not found: {handoff_path}", None
     try:
         record = json.loads(handoff_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return f"cannot read handoff.json for wait_job: {error}"
+        return f"cannot read handoff.json for wait_job: {error}", None
     if not isinstance(record, dict):
-        return "handoff.json must be a JSON object"
+        return "handoff.json must be a JSON object", None
     if record.get("status") == "done":
-        return "handoff.json status is already done; refusing wait_job"
+        return "handoff.json status is already done; refusing wait_job", None
     pending_job = record.get("pending_job")
     if not isinstance(pending_job, dict):
-        return "handoff.json is missing a pending_job object for wait_job"
+        return "handoff.json is missing a pending_job object for wait_job", None
     job_status = pending_job.get("status")
     if isinstance(job_status, str) and job_status.strip().lower() in COMPLETED_JOB_STATUSES:
-        return f"handoff.json pending_job is no longer pending (status={job_status!r})"
+        return f"handoff.json pending_job is no longer pending (status={job_status!r})", None
     recorded_raw = pending_job.get("result_path")
     if not isinstance(recorded_raw, str) or not recorded_raw.strip():
-        return "handoff.json pending_job is missing result_path"
+        return "handoff.json pending_job is missing result_path", None
     recorded = Path(recorded_raw)
     if not recorded.is_absolute():
         recorded = handoff_path.parent / recorded
@@ -388,8 +447,16 @@ def verify_pending_job_in_handoff(handoff_path, result_path):
         return (
             f"wait_job result_path {result_path} does not match "
             f"handoff.json pending_job.result_path {recorded}"
-        )
-    return None
+        ), None
+    handoff_pid, pid_err = parse_pid(pending_job.get("pid"), "handoff.json pending_job.pid")
+    if pid_err is not None:
+        return pid_err, None
+    if stop_pid is not None and handoff_pid is not None and stop_pid != handoff_pid:
+        return (
+            f"wait_job pid {stop_pid} does not match "
+            f"handoff.json pending_job.pid {handoff_pid}"
+        ), None
+    return None, (stop_pid if stop_pid is not None else handoff_pid)
 
 
 def build_resume_command(repo, session_id, model_flags):
@@ -474,7 +541,15 @@ def sleep_within_budget(seconds, *, budget_deadline, now_fn, sleep_fn, poll_step
 
 
 def wait_for_result_file(
-    result_path, timeout, *, budget_deadline, now_fn, sleep_fn, poll_step
+    result_path,
+    timeout,
+    *,
+    budget_deadline,
+    now_fn,
+    sleep_fn,
+    poll_step,
+    job_pid=None,
+    is_pid_alive_fn=is_pid_alive,
 ):
     job_deadline = now_fn() + timeout
     while True:
@@ -485,6 +560,11 @@ def wait_for_result_file(
             return "timeout"
         if result_path.is_file():
             return "ready"
+        pid = job_pid if job_pid is not None else read_publisher_pid(result_path)
+        if pid is not None and not is_pid_alive_fn(pid):
+            if result_path.is_file():
+                return "ready"
+            return "job_exited"
         wait_end = (
             min(job_deadline, budget_deadline)
             if budget_deadline is not None
@@ -552,6 +632,7 @@ def run_loop(
     sleep_fn=time.sleep,
     poll_step=30.0,
     job_poll_step=5.0,
+    is_pid_alive_fn=is_pid_alive,
     log_fn=None,
 ):
     if not repo.is_dir():
@@ -612,6 +693,7 @@ def run_loop(
     last_outcome = None
     last_handoff = None
     last_result_path = None
+    last_job_pid = None
     last_events_path = None
     last_stderr_path = None
     last_summary_path = None
@@ -635,6 +717,7 @@ def run_loop(
                 "last_outcome": last_outcome,
                 "last_handoff": last_handoff,
                 "last_result_path": last_result_path,
+                "last_job_pid": last_job_pid,
                 "last_events_file": str(last_events_path) if last_events_path is not None else None,
                 "last_stderr_file": str(last_stderr_path) if last_stderr_path is not None else None,
                 "last_summary_file": str(last_summary_path) if last_summary_path is not None else None,
@@ -754,6 +837,8 @@ def run_loop(
             last_outcome = stop["outcome"]
             last_handoff = stop.get("handoff")
             last_result_path = stop.get("result_path")
+            if stop["outcome"] != "wait_job":
+                last_job_pid = None
 
         # Rule 1: human_decision takes highest unconditional priority.
         if stop is not None and stop["outcome"] == "human_decision":
@@ -781,13 +866,20 @@ def run_loop(
             if stop["outcome"] == "wait_job":
                 handoff_path = Path(stop["handoff"])
                 target_file = Path(stop["result_path"])
-                verify_err = verify_pending_job_in_handoff(handoff_path, target_file)
+                verify_err, explicit_pid = verify_pending_job_in_handoff(
+                    handoff_path, target_file, stop_pid=stop.get("pid")
+                )
                 if verify_err is not None:
                     return finish(1, "failed", verify_err)
+                effective_pid = (
+                    explicit_pid if explicit_pid is not None else read_publisher_pid(target_file)
+                )
+                last_job_pid = effective_pid
                 # Preserve active budget_deadline; only clear consecutive transient streak.
                 consecutive_transient = 0
                 persist("waiting_job", reason=stop["summary"])
-                log(f"waiting locally for job result: {target_file}")
+                pid_note = f" (pid={effective_pid})" if effective_pid is not None else ""
+                log(f"waiting locally for job result: {target_file}{pid_note}")
                 wait_status = wait_for_result_file(
                     target_file,
                     job_wait_timeout,
@@ -795,9 +887,22 @@ def run_loop(
                     now_fn=now_fn,
                     sleep_fn=sleep_fn,
                     poll_step=job_poll_step,
+                    job_pid=explicit_pid,
+                    is_pid_alive_fn=is_pid_alive_fn,
                 )
                 if wait_status == "budget_exhausted":
                     return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                if wait_status == "job_exited":
+                    dead_pid = (
+                        explicit_pid if explicit_pid is not None else read_publisher_pid(target_file)
+                    )
+                    last_job_pid = dead_pid
+                    pid_detail = f" (pid={dead_pid})" if dead_pid is not None else ""
+                    return finish(
+                        1,
+                        "job_exited",
+                        f"Background job{pid_detail} exited without publishing result: {target_file}",
+                    )
                 if wait_status != "ready":
                     return finish(
                         1,
