@@ -54,15 +54,6 @@ def wait_until(predicate, *, timeout=5.0, interval=0.05):
     return False
 
 
-class FakeWorkerProc:
-    def __init__(self, exit_code, pid=99111):
-        self.pid = pid
-        self._exit_code = exit_code
-
-    def wait(self):
-        return self._exit_code
-
-
 class CodexJobTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -72,30 +63,33 @@ class CodexJobTest(unittest.TestCase):
         self.prompt.write_text("Synthetic prompt", encoding="utf-8")
 
     def publish(self, exit_code, terminal=None, options=None, *, noise=False, job=None):
-        thread = {"type": "thread.started", "thread_id": "fixture-session"}
         job = self.job if job is None else job
-
-        def fake_popen(command, *, cwd, stdin, stdout, stderr):
-            self.command = command
-            self.assertEqual(cwd, self.job)
-            self.assertEqual(stdin.read(), b"Synthetic prompt")
-            if noise:
-                stdout.write(b"Wrapper warning before startup\n")
-            stdout.write((json.dumps(thread) + "\n").encode())
-            if noise:
-                stdout.write(b"\nnull\n")
-            if terminal:
-                stdout.write((json.dumps({"type": terminal}) + "\n").encode())
-            if noise:
-                stdout.write(b"Wrapper warning after exit\n")
-            stdout.flush()
-            return FakeWorkerProc(exit_code)
-
-        with (
-            patch.object(JOB, "process_start_token", return_value="Sun Dec  6 19:50:00 2026"),
-            patch.object(JOB.subprocess, "Popen", side_effect=fake_popen),
-        ):
+        executable_dir = self.job / "fixture-bin"
+        executable_dir.mkdir()
+        args_path = self.job / "worker-args.json"
+        fake = executable_dir / "codex"
+        lines = [{"type": "thread.started", "thread_id": "fixture-session"}]
+        if noise:
+            lines = ["Wrapper warning before startup", *lines, None, ""]
+        if terminal:
+            lines.append({"type": terminal})
+        if noise:
+            lines.append("Wrapper warning after exit")
+        fake.write_text(
+            f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+assert sys.stdin.read() == "Synthetic prompt"
+Path({str(args_path)!r}).write_text(json.dumps(["codex", *sys.argv[1:]]))
+for value in {lines!r}:
+    print(value if isinstance(value, str) else json.dumps(value))
+sys.exit({exit_code})
+"""
+        )
+        fake.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": f"{executable_dir}:{os.environ['PATH']}"}):
             result = JOB.publish(job, self.job, self.prompt, options or [])
+        self.command = json.loads(args_path.read_text())
         self.assertEqual(JOB.wait(job, 0), result)
         return result
 
@@ -108,7 +102,8 @@ class CodexJobTest(unittest.TestCase):
         self.assertFalse((self.job / "result.tmp").exists())
         publisher = json.loads((self.job / "publisher.json").read_text(encoding="utf-8"))
         self.assertEqual(publisher["pid"], os.getpid())
-        self.assertEqual(publisher["worker_pid"], 99111)
+        self.assertGreater(publisher["worker_pid"], 0)
+        self.assertGreater(publisher["worker_pgid"], 0)
         self.assertEqual(Path(publisher["result_path"]).resolve(), (self.job / "result.json").resolve())
 
     def test_retains_session_on_process_failure(self):
@@ -155,6 +150,69 @@ class CodexJobTest(unittest.TestCase):
             result,
             {"status": "job_exited", "pid": 424242, "worker_pid": 525252, "worker_state": "running"},
         )
+
+    def test_wait_checks_deadline_after_worker_probe(self):
+        job = self.job / "late-worker-probe"
+        job.mkdir()
+        JOB.write_publisher_record(job, pid=11111, worker_pid=22222)
+        now = [0.0]
+
+        def probe(pid, **_kwargs):
+            if pid == 11111:
+                return False
+            now[0] = 2.0
+            return True
+
+        self.assertEqual(JOB.wait(job, 1, now_fn=lambda: now[0], is_pid_alive_fn=probe),
+                         {"status": "timeout"})
+
+    def test_worker_probe_failure_preserves_unknown_state(self):
+        with patch("job_liveness.query_process_identity", return_value=("UNKNOWN", None)):
+            self.assertEqual(JOB.inspect_worker_state({"worker_pid": 11111}), (11111, "unknown"))
+
+    def test_wait_rechecks_deadline_after_reading_result(self):
+        for late_publication in (False, True):
+            with self.subTest(late_publication=late_publication):
+                job = (self.job / str(late_publication)).resolve()
+                job.mkdir()
+                target = job / "result.json"
+                JOB.write_publisher_record(job, pid=11111)
+                now = [0.0]
+                original_read = Path.read_text
+
+                def publish_and_exit(_pid):
+                    target.write_text('{"status": "completed"}')
+                    return False
+
+                def slow_read(path, *args, **kwargs):
+                    if path == target:
+                        now[0] = 2.0
+                    return original_read(path, *args, **kwargs)
+
+                if not late_publication:
+                    target.write_text('{"status": "completed"}')
+                with patch.object(Path, "read_text", slow_read):
+                    result = JOB.wait(job, 1, now_fn=lambda: now[0], is_pid_alive_fn=publish_and_exit)
+                self.assertEqual(result, {"status": "timeout"})
+
+    def test_wait_tracks_replacement_publisher_after_exit_probe(self):
+        job = self.job / "replacement-publisher"
+        job.mkdir()
+        JOB.write_publisher_record(job, pid=11111)
+        now = [0.0]
+
+        def probe(pid):
+            if pid == 11111:
+                JOB.write_publisher_record(job, pid=22222)
+                return False
+            (job / "result.json").write_text('{"status": "completed"}')
+            return True
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        self.assertEqual(JOB.wait(job, 5, now_fn=lambda: now[0], sleep_fn=sleep, is_pid_alive_fn=probe),
+                         {"status": "completed"})
 
     def test_wait_returns_result_on_publish_then_exit_race(self):
         job = self.job / "race-job"
@@ -255,12 +313,23 @@ class CodexJobTest(unittest.TestCase):
         self.assertEqual((job_dir / "summary.txt").read_text(encoding="utf-8").strip(), "simulated worker summary")
 
     def test_simulation_concurrent_starts_and_duplicate_run_preserve_single_worker(self):
+        self.assert_one_worker_under_contention(abandoned=False)
+
+    def test_simulation_concurrent_recovery_of_abandoned_claim_runs_one_worker(self):
+        self.assert_one_worker_under_contention(abandoned=True)
+
+    def assert_one_worker_under_contention(self, *, abandoned):
         bin_dir = self.job / "bin-concurrent"
         bin_dir.mkdir()
         marker = self.job / "worker-starts.log"
         write_fake_codex(bin_dir, delay=0.8, session_id="sim-once-sid", marker_file=marker)
         job_dir = self.job / "shared-empty-job"
         job_dir.mkdir(mode=0o700)
+        if abandoned:
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait(timeout=5)
+            (job_dir / ".claim").write_text(json.dumps({"state": "starting", "starter_pid": dead.pid}))
+            JOB.write_publisher_record(job_dir, pid=dead.pid)
         env = dict(os.environ)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
 
@@ -316,8 +385,8 @@ class CodexJobTest(unittest.TestCase):
         os.environ["PATH"] = f"{bin_dir}:{orig_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
 
-        with patch.object(JOB, "write_publisher_record", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
+        with patch.object(JOB, "_expect_startup_message", side_effect=OSError("before authorization")):
+            with self.assertRaisesRegex(OSError, "before authorization"):
                 JOB.start(job_dir, self.job, self.prompt, ["-m", "fixture"])
 
         # Give any hypothetical escaped child time to execute; confirm Codex never started
@@ -471,15 +540,10 @@ time.sleep(60)
             with self.assertRaises(OSError):
                 JOB.publish(job_dir, self.job, self.prompt, ["-m", "fixture"])
 
-        self.assertGreaterEqual(call_count[0], 2)
-        if pid_file.is_file():
-            worker_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            self.assertTrue(
-                wait_until(lambda: not JOB.is_pid_alive(worker_pid), timeout=5.0),
-                f"worker {worker_pid} leaked after worker metadata write failure",
-            )
+        self.assertEqual(call_count[0], 1)
+        self.assertFalse(pid_file.exists(), "Codex executed before its identity was recorded")
 
-    def test_simulation_pipe_failure_and_killed_unconfirmed_start_allow_retry(self):
+    def test_simulation_socket_failure_and_abandoned_claim_allow_retry(self):
         bin_dir = self.job / "bin-pipe-retry"
         bin_dir.mkdir()
         marker = self.job / "pipe-retry-worker.log"
@@ -489,8 +553,8 @@ time.sleep(60)
         os.environ["PATH"] = f"{bin_dir}:{orig_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
 
-        # Case 1: os.pipe() failure cleans up .claim immediately.
-        with patch.object(JOB.os, "pipe", side_effect=OSError("EMFILE")):
+        # Case 1: startup socket failure cleans up .claim immediately.
+        with patch.object(JOB.socket, "socketpair", side_effect=OSError("EMFILE")):
             with self.assertRaises(OSError):
                 JOB.start(job_dir, self.job, self.prompt, ["-m", "fixture"])
         self.assertFalse((job_dir / ".claim").exists())
@@ -540,16 +604,301 @@ time.sleep(60)
         self.assertFalse((job_dir / ".claim").exists())
         self.assertFalse((job_dir / "publisher.json").exists())
 
-    def test_simulation_foreground_sigint_cleans_up_worker_ignoring_sigint(self):
-        bin_dir = self.job / "bin-sigint"
+    def test_publisher_setup_error_leaves_directory_reusable(self):
+        job = self.job / "failed-before-ready"
+        original_popen = subprocess.Popen
+        original_write = JOB.write_publisher_record
+
+        def remove_prompt_before_spawn(*args, **kwargs):
+            self.prompt.unlink()
+            return original_popen(*args, **kwargs)
+
+        def write_after_child_rolled_back(*args, **kwargs):
+            self.assertTrue(wait_until(lambda: not (job / ".claim").exists()))
+            return original_write(*args, **kwargs)
+
+        with (
+            patch.object(JOB.subprocess, "Popen", side_effect=remove_prompt_before_spawn),
+            patch.object(JOB, "write_publisher_record", side_effect=write_after_child_rolled_back),
+        ):
+            with self.assertRaisesRegex(OSError, "publisher readiness"):
+                JOB.start(job, self.job, self.prompt, [])
+
+        self.assertFalse((job / ".claim").exists())
+        self.assertFalse((job / "publisher.json").exists())
+        self.assertFalse((job / "events.jsonl").exists())
+
+    def test_simulation_publisher_killed_during_log_commit_allows_same_dir_retry(self):
+        job = self.job / "killed-during-log-commit"
+        bin_dir = self.job / "bin-log-commit"
+        bin_dir.mkdir()
+        marker = self.job / "worker-starts"
+        write_fake_codex(bin_dir, marker_file=marker)
+        original_popen = subprocess.Popen
+        interception = """
+import importlib.util
+import os
+from pathlib import Path
+import signal
+import sys
+script = sys.argv[1]
+spec = importlib.util.spec_from_file_location('bridge', script)
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+link = os.link
+def die_after_first_link(source, destination, *args, **kwargs):
+    link(source, destination, *args, **kwargs)
+    if Path(destination).name == 'events.jsonl':
+        os.kill(os.getpid(), signal.SIGKILL)
+os.link = die_after_first_link
+sys.argv = sys.argv[1:]
+sys.exit(bridge.main())
+"""
+
+        def inject_publisher_death(command, **kwargs):
+            return original_popen([sys.executable, "-B", "-c", interception, *command[2:]], **kwargs)
+
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+            with patch.object(JOB.subprocess, "Popen", side_effect=inject_publisher_death):
+                with self.assertRaisesRegex(OSError, "worker launch"):
+                    JOB.start(job, self.job, self.prompt, [])
+            self.assertFalse(marker.exists())
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    restarted = JOB.start(job, self.job, self.prompt, [])
+                    break
+                except FileExistsError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+
+        self.assertEqual(restarted["status"], "started")
+        self.assertEqual(JOB.wait(job, 5)["status"], "completed")
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
+
+    def test_second_log_link_collision_rolls_back_only_owned_link(self):
+        job = self.job / "log-link-collision"
+        original_link = os.link
+        stderr = job / "stderr.log"
+
+        def create_external_log(source, destination, *args, **kwargs):
+            if destination == stderr.resolve():
+                stderr.write_text("external diagnostics")
+            return original_link(source, destination, *args, **kwargs)
+
+        with patch.object(JOB.os, "link", side_effect=create_external_log):
+            with self.assertRaises(FileExistsError):
+                JOB.publish(job, self.job, self.prompt, [])
+        self.assertFalse((job / ".claim").exists())
+        self.assertFalse((job / "events.jsonl").exists())
+        self.assertEqual(stderr.read_text(), "external diagnostics")
+
+    def test_setup_failure_preserves_diagnostics_created_after_claim(self):
+        for as_directory in (False, True):
+            with self.subTest(as_directory=as_directory):
+                job = self.job / f"appeared-during-setup-{as_directory}"
+                external = job / "stderr.log"
+                original_popen = subprocess.Popen
+
+                def create_external_log(*args, **kwargs):
+                    if as_directory:
+                        external.mkdir()
+                    else:
+                        external.write_text("external diagnostics")
+                    return original_popen(*args, **kwargs)
+
+                with patch.object(JOB.subprocess, "Popen", side_effect=create_external_log):
+                    with self.assertRaisesRegex(OSError, "publisher readiness"):
+                        JOB.start(job, self.job, self.prompt, [])
+                self.assertFalse((job / ".claim").exists())
+                self.assertFalse((job / "events.jsonl").exists())
+                if as_directory:
+                    self.assertTrue(external.is_dir())
+                else:
+                    self.assertEqual(external.read_text(), "external diagnostics")
+
+    def test_start_does_not_block_on_launcher_log_fifo(self):
+        job = self.job / "launcher-fifo"
+        job.mkdir()
+        fifo = job / "launcher.log"
+        os.mkfifo(fifo)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "start", str(job), str(self.job), str(self.prompt)],
+            capture_output=True, text=True, timeout=2,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(stat.S_ISFIFO(fifo.stat().st_mode))
+        self.assertFalse((job / ".claim").exists())
+
+    def test_worker_exec_restores_sigpipe(self):
+        job = self.job / "sigpipe"
+        bin_dir = self.job / "bin-sigpipe"
         bin_dir.mkdir()
         fake = bin_dir / "codex"
         fake.write_text(
+            """#!/bin/sh
+kill -PIPE $$
+printf '%s\\n' '{"type":"turn.completed"}'
+"""
+        )
+        fake.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+            result = JOB.publish(job, self.job, self.prompt, [])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["process_exit_code"], -signal.SIGPIPE)
+
+    def test_start_preserves_existing_diagnostics_on_rejection(self):
+        job = self.job / "existing-diagnostics"
+        job.mkdir()
+        stderr = job / "stderr.log"
+        stderr.write_text("original diagnostics")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "start", str(job), str(self.job), str(self.prompt)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(stderr.read_text(), "original diagnostics")
+        self.assertFalse((job / "publisher.json").exists())
+
+    def test_simulation_start_timeout_before_ready_does_not_authorize_worker(self):
+        job = self.job / "paused-before-ready"
+        bin_dir = self.job / "bin-paused"
+        bin_dir.mkdir()
+        marker = self.job / "should-not-launch"
+        write_fake_codex(bin_dir, marker_file=marker)
+        original_popen = subprocess.Popen
+
+        def spawn_paused(command, **kwargs):
+            return original_popen(
+                ["/bin/sh", "-c", 'kill -STOP $$; exec "$@"', "paused-publisher", *command],
+                **kwargs,
+            )
+
+        with (
+            patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}),
+            patch.object(JOB.subprocess, "Popen", side_effect=spawn_paused),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "publisher readiness"):
+                JOB.start(job, self.job, self.prompt, [], startup_timeout=0.25)
+
+        self.assertFalse(marker.exists())
+        self.assertFalse((job / ".claim").exists())
+        self.assertFalse((job / "publisher.json").exists())
+        self.assertFalse((job / "events.jsonl").exists())
+
+    def test_simulation_lost_launch_reply_preserves_committed_task(self):
+        job = self.job / "lost-launch-reply"
+        bin_dir = self.job / "bin-lost-reply"
+        bin_dir.mkdir()
+        marker = self.job / "launched"
+        write_fake_codex(bin_dir, marker_file=marker)
+        original_expect = JOB._expect_startup_message
+
+        def lose_launch_reply(channel, expected, deadline, description):
+            if description == "worker launch":
+                raise TimeoutError("simulated lost launch reply")
+            original_expect(channel, expected, deadline, description)
+
+        with (
+            patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}),
+            patch.object(JOB, "_expect_startup_message", side_effect=lose_launch_reply),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "lost launch reply"):
+                JOB.start(job, self.job, self.prompt, [])
+            with self.assertRaises(FileExistsError):
+                JOB.start(job, self.job, self.prompt, [])
+
+        self.assertEqual(JOB.wait(job, 5)["status"], "completed")
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
+
+    def test_start_reports_exec_failure_and_preserves_failed_result(self):
+        job = self.job / "codex-missing"
+        bin_dir = self.job / "empty-bin"
+        bin_dir.mkdir()
+        with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            started = JOB.start(job, self.job, self.prompt, [])
+        self.assertEqual(started["status"], "failed")
+        self.assertEqual(Path(started["result_path"]), (job / "result.json").resolve())
+        self.assertEqual(JOB.wait(job, 5)["status"], "failed")
+        self.assertIn("codex", (job / "stderr.log").read_text())
+
+    def test_worker_wrapper_exit_before_exec_does_not_report_started(self):
+        for sent_ready in (False, True):
+            with self.subTest(sent_ready=sent_ready):
+                self.assert_worker_wrapper_failure_reported(sent_ready=sent_ready)
+
+    def assert_worker_wrapper_failure_reported(self, *, sent_ready):
+        job = self.job / f"wrapper-exit-{sent_ready}"
+        original_popen = subprocess.Popen
+        interception = f"""
+import importlib.util
+import subprocess
+import sys
+script = sys.argv[1]
+spec = importlib.util.spec_from_file_location('bridge', script)
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+launch = subprocess.Popen
+expect = bridge._expect_startup_message
+stub = None
+def exit_before_exec(command, **kwargs):
+    global stub
+    if '--exec-worker' not in command:
+        return launch(command, **kwargs)
+    fd = command[command.index('--exec-worker') + 1]
+    code = "raise SystemExit(1)"
+    if {sent_ready!r}:
+        code = f"import socket; socket.socket(fileno={{fd}}).sendall(b'R'); raise SystemExit(1)"
+    stub = launch([sys.executable, '-c', code], **kwargs)
+    return stub
+def force_exit_before_authorization(channel, expected, deadline, description):
+    answer = expect(channel, expected, deadline, description)
+    if {sent_ready!r} and description == "worker readiness":
+        stub.wait(timeout=5)
+    return answer
+subprocess.Popen = exit_before_exec
+bridge._expect_startup_message = force_exit_before_authorization
+sys.argv = sys.argv[1:]
+sys.exit(bridge.main())
+"""
+
+        def inject_worker_exit(command, **kwargs):
+            return original_popen([sys.executable, "-B", "-c", interception, *command[2:]], **kwargs)
+
+        with patch.object(JOB.subprocess, "Popen", side_effect=inject_worker_exit):
+            response = JOB.start(job, self.job, self.prompt, [])
+        self.assertEqual(response["status"], "failed")
+        self.assertEqual(JOB.wait(job, 5)["status"], "failed")
+
+    def test_simulation_foreground_sigint_cleans_up_worker_ignoring_sigint(self):
+        self.assert_foreground_sigint_reaps_worker(exits_during_interrupt=False)
+
+    def test_simulation_foreground_sigint_reaps_group_if_executor_exits_during_interrupt(self):
+        self.assert_foreground_sigint_reaps_worker(exits_during_interrupt=True)
+
+    def assert_foreground_sigint_reaps_worker(self, *, exits_during_interrupt):
+        bin_dir = self.job / "bin-sigint"
+        bin_dir.mkdir()
+        child_pid_path = self.job / "worker-child.pid"
+        release = self.job / "allow-worker-exit"
+        fake = bin_dir / "codex"
+        fake.write_text(
             f"""#!{sys.executable}
-import json, signal, sys, time
+import json, signal, subprocess, sys, time
+from pathlib import Path
 signal.signal(signal.SIGINT, signal.SIG_IGN)
+child = subprocess.Popen([
+    sys.executable, "-c",
+    "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)",
+])
+Path({str(child_pid_path)!r}).write_text(str(child.pid))
 print(json.dumps({{"type": "thread.started", "thread_id": "sigint-ign"}}), flush=True)
-time.sleep(60)
+if {exits_during_interrupt!r}:
+    while not Path({str(release)!r}).is_file():
+        time.sleep(0.005)
+else:
+    time.sleep(60)
 """,
             encoding="utf-8",
         )
@@ -574,12 +923,22 @@ time.sleep(60)
         worker_pid = rec["worker_pid"]
         self.addCleanup(lambda: JOB.is_pid_alive(worker_pid) and os.kill(worker_pid, signal.SIGKILL))
 
+        self.assertTrue(wait_until(lambda: child_pid_path.is_file() and child_pid_path.stat().st_size))
+        child_pid = int(child_pid_path.read_text())
+        self.addCleanup(lambda: JOB.is_pid_alive(child_pid) and os.kill(child_pid, signal.SIGKILL))
+
         # Send SIGINT to publisher; worker ignores SIGINT, so publisher must SIGKILL + reap it.
         pub.send_signal(signal.SIGINT)
+        release.touch()
         pub.wait(timeout=5)
         self.assertTrue(
             wait_until(lambda: not JOB.is_pid_alive(worker_pid), timeout=5.0),
             f"worker {worker_pid} ignoring SIGINT survived foreground Ctrl-C",
+        )
+
+        self.assertTrue(
+            wait_until(lambda: not JOB.is_pid_alive(child_pid), timeout=5.0),
+            f"child command {child_pid} survived foreground Ctrl-C",
         )
 
     def test_simulation_process_identity_is_invariant_across_timezone_changes(self):

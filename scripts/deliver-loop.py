@@ -539,95 +539,75 @@ def wait_for_result_file(
     diag_out=None,
 ):
     job_deadline = now_fn() + timeout
+    wait_end = job_deadline if budget_deadline is None else min(job_deadline, budget_deadline)
+
+    def deadline():
+        return _check_wait_deadlines(now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline)
+
+    def observe():
+        # A publisher writes its identity before publishing the result.
+        ready = result_path.is_file()
+        record = read_publisher_record(result_path)
+        expired, now = deadline()
+        if expired is not None:
+            return expired, None, now
+        if job_pid is not None and record is not None:
+            recorded_lstart = record.get("pid_lstart")
+            pid_reused = (
+                job_pid_lstart is not None
+                and recorded_lstart is not None
+                and recorded_lstart != job_pid_lstart
+            )
+            if record["pid"] != job_pid or pid_reused:
+                if diag_out is not None:
+                    diag_out.update(conflict_pid=record["pid"], conflict_lstart=recorded_lstart)
+                return "pid_conflict", None, now
+        return ("ready" if ready else None), record, now
+
     while True:
-        expired, current = _check_wait_deadlines(
-            now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
-        )
+        expired, _ = deadline()
         if expired is not None:
             return expired
-        if result_path.is_file():
-            expired_after_stat, _ = _check_wait_deadlines(
-                now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
-            )
-            if expired_after_stat is not None:
-                return expired_after_stat
-            return "ready"
-        wait_end = (
-            min(job_deadline, budget_deadline)
-            if budget_deadline is not None
-            else job_deadline
-        )
-        remaining = wait_end - current
-        if remaining <= 0:
-            if budget_deadline is not None and current >= budget_deadline:
-                return "budget_exhausted"
-            return "timeout"
-
-        record = read_publisher_record(result_path)
-        if job_pid is not None and record is not None and record["pid"] != job_pid:
-            if diag_out is not None:
-                diag_out["conflict_pid"] = record["pid"]
-            return "pid_conflict"
-
-        pid = job_pid
-        expected_lstart = job_pid_lstart
-        matching_record = None
-        if record is not None:
-            matching_record = record
-            if pid is None:
-                pid = record["pid"]
-                expected_lstart = record.get("pid_lstart")
-            elif expected_lstart is None:
-                expected_lstart = record.get("pid_lstart")
-
+        status, record, now = observe()
+        if status is not None:
+            return status
+        pid = job_pid if job_pid is not None else (record["pid"] if record is not None else None)
         if pid is not None:
+            expected_lstart = record.get("pid_lstart") if record is not None else None
+            if job_pid is not None and job_pid_lstart is not None:
+                expected_lstart = job_pid_lstart
             alive = call_liveness_probe(
-                is_pid_alive_fn,
-                pid,
-                expected_lstart=expected_lstart,
-                timeout=remaining,
+                is_pid_alive_fn, pid, expected_lstart=expected_lstart, timeout=wait_end - now
             )
-            expired_after_probe, after_probe = _check_wait_deadlines(
-                now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
-            )
-            if expired_after_probe is not None:
-                return expired_after_probe
-            if not alive:
-                if result_path.is_file():
-                    expired_after_recheck, _ = _check_wait_deadlines(
-                        now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
-                    )
-                    if expired_after_recheck is not None:
-                        return expired_after_recheck
-                    return "ready"
-                latest_record = read_publisher_record(result_path)
-                if job_pid is not None and latest_record is not None and latest_record["pid"] != job_pid:
-                    if diag_out is not None:
-                        diag_out["conflict_pid"] = latest_record["pid"]
-                    return "pid_conflict"
-                worker_record = latest_record if latest_record is not None else matching_record
-                worker_remaining = wait_end - after_probe
-                if worker_remaining <= 0:
-                    if budget_deadline is not None and after_probe >= budget_deadline:
-                        return "budget_exhausted"
-                    return "timeout"
+            expired, now = deadline()
+            if expired is not None:
+                return expired
+            if alive is False:
+                status, latest, now = observe()
+                if status is not None:
+                    return status
+                if latest is not None and (
+                    latest["pid"] != pid
+                    or (expected_lstart and latest.get("pid_lstart")
+                        and latest["pid_lstart"] != expected_lstart)
+                ):
+                    # The directory may have been reclaimed during the probe.
+                    # Observe the new publisher on the next poll.
+                    sleep_fn(min(poll_step, wait_end - now))
+                    continue
                 worker_pid, worker_state = inspect_worker_state(
-                    worker_record,
+                    latest if latest is not None else record,
                     is_pid_alive_fn=is_pid_alive_fn,
-                    timeout=worker_remaining,
+                    timeout=wait_end - now,
                 )
+                expired, _ = deadline()
+                if expired is not None:
+                    return expired
                 if diag_out is not None:
-                    diag_out["pid"] = pid
-                    diag_out["worker_pid"] = worker_pid
-                    diag_out["worker_state"] = worker_state
+                    diag_out.update(pid=pid, worker_pid=worker_pid, worker_state=worker_state)
                 return "job_exited"
-            remaining = wait_end - after_probe
-            if remaining <= 0:
-                if budget_deadline is not None and after_probe >= budget_deadline:
-                    return "budget_exhausted"
-                return "timeout"
 
-        sleep_fn(min(poll_step, remaining))
+        sleep_fn(min(poll_step, wait_end - now))
 
 
 def validate_run_dir_outside_repo(run_dir, repo):
@@ -652,20 +632,32 @@ def validate_run_dir_outside_repo(run_dir, repo):
             )
 
 
-def default_runner(command, cwd, prompt_text, events_path, stderr_path):
-    with events_path.open("xb") as events, stderr_path.open("xb") as stderr:
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=cwd,
-                input=prompt_text.encode("utf-8"),
-                stdout=events,
-                stderr=stderr,
-            )
-            return proc.returncode
-        except OSError as error:
-            stderr.write(f"{error}\n".encode("utf-8"))
-            return 1
+class _ResumeDeadlineReached(Exception):
+    pass
+
+
+def default_runner(command, cwd, prompt_text, events_path, stderr_path, *, before_spawn=None):
+    request = prompt_text.encode("utf-8")
+    try:
+        with events_path.open("xb") as events, stderr_path.open("xb") as stderr:
+            if before_spawn is not None:
+                before_spawn()
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=cwd,
+                    input=request,
+                    stdout=events,
+                    stderr=stderr,
+                )
+                return proc.returncode
+            except OSError as error:
+                stderr.write(f"{error}\n".encode("utf-8"))
+                return 1
+    except _ResumeDeadlineReached:
+        events_path.unlink(missing_ok=True)
+        stderr_path.unlink(missing_ok=True)
+        raise
 
 
 def run_loop(
@@ -817,6 +809,10 @@ def run_loop(
             "state_file": str(state_path),
         }
 
+    def check_resume_deadline():
+        if budget_deadline is not None and now_fn() >= budget_deadline:
+            raise _ResumeDeadlineReached
+
     try:
       while True:
         if budget_deadline is not None and now_fn() >= budget_deadline:
@@ -825,6 +821,9 @@ def run_loop(
         if stop_path.exists():
             stop_path.unlink()
 
+        previous_attempt = (
+            attempt, last_events_path, last_stderr_path, last_summary_path, last_stop_archive
+        )
         attempt += 1
         prefix = f"{attempt:03d}"
         events_path = attempts_dir / f"{prefix}-events.jsonl"
@@ -865,7 +864,16 @@ def run_loop(
             f"attempt {attempt}: {'exec' if session_id is None else f'resume {session_id}'} "
             f"(events: {events_path})"
         )
-        proc_rc = runner(command, repo, next_prompt, events_path, stderr_path)
+        try:
+            check_resume_deadline()
+            runner_args = (command, repo, next_prompt, events_path, stderr_path)
+            if runner is default_runner:
+                proc_rc = runner(*runner_args, before_spawn=check_resume_deadline)
+            else:
+                proc_rc = runner(*runner_args)
+        except _ResumeDeadlineReached:
+            attempt, last_events_path, last_stderr_path, last_summary_path, last_stop_archive = previous_attempt
+            return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
         parsed = parse_events(events_path)
 
         stop, stop_err = read_stop_signal(stop_path)
@@ -965,12 +973,19 @@ def run_loop(
                 if wait_status == "budget_exhausted":
                     return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
                 if wait_status == "pid_conflict":
-                    return finish(
-                        1,
-                        "failed",
-                        f"wait_job pid {explicit_pid} conflicts with trusted publisher.json pid "
-                        f"{wait_diag.get('conflict_pid')} for {target_file}",
-                    )
+                    recorded_pid = wait_diag["conflict_pid"]
+                    if recorded_pid == explicit_pid:
+                        reason = (
+                            f"wait_job pid {explicit_pid} was reused. Expected process start "
+                            f"{initial_lstart!r}, but publisher.json recorded "
+                            f"{wait_diag['conflict_lstart']!r} for {target_file}"
+                        )
+                    else:
+                        reason = (
+                            f"wait_job pid {explicit_pid} conflicts with trusted publisher.json pid "
+                            f"{recorded_pid} for {target_file}"
+                        )
+                    return finish(1, "failed", reason)
                 if wait_status == "job_exited":
                     dead_pid = wait_diag.get("pid", effective_pid)
                     worker_pid = wait_diag.get("worker_pid")

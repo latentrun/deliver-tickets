@@ -836,6 +836,49 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(len(calls), len(steps))
 
+    def test_quota_expiry_opening_resume_logs_keeps_previous_attempt(self):
+        run_dir = self.next_run_dir()
+        clock = FakeClock(start=1000)
+        original_open = Path.open
+        original_run = subprocess.run
+        calls = []
+
+        def slow_open(path, *args, **kwargs):
+            stream = original_open(path, *args, **kwargs)
+            if path.name == "002-stderr.log":
+                clock.current = 1020
+            return stream
+
+        def fake_exec(command, **kwargs):
+            if command[0] != "fixture-codex":
+                return original_run(command, **kwargs)
+            calls.append(command[1])
+            for event in (
+                {"type": "thread.started", "thread_id": "sid-quick"},
+                {"type": "turn.completed"},
+            ):
+                kwargs["stdout"].write((json.dumps(event) + "\n").encode())
+            outcome = "quota_wait" if len(calls) == 1 else "done"
+            (run_dir / "stop.json").write_text(json.dumps({"outcome": outcome, "summary": outcome}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            unittest.mock.patch.object(Path, "open", slow_open),
+            unittest.mock.patch.object(subprocess, "run", side_effect=fake_exec),
+        ):
+            result = LOOP.run_loop(
+                repo=self.repo, run_dir=run_dir, prompt_file=self.prompt,
+                wait_seconds=1, max_wait_seconds=10, job_wait_timeout=1, codex_bin="fixture-codex",
+                now_fn=clock.now, sleep_fn=clock.sleep, log_fn=lambda _message: None,
+            )
+        state = json.loads((run_dir / "state.json").read_text())
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertEqual(calls, ["exec"])
+        self.assertEqual(state["attempt"], 1)
+        self.assertTrue(state["last_events_file"].endswith("001-events.jsonl"))
+        self.assertFalse((run_dir / "attempts" / "002-events.jsonl").exists())
+        self.assertFalse((run_dir / "attempts" / "002-stderr.log").exists())
+
     def test_wakeup_past_budget_deadline_stops_before_launch(self):
         clock = FakeClock(start=1000.0)
         orig_sleep = clock.sleep
@@ -1484,6 +1527,78 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertAlmostEqual(probe_calls[1][1], 0.4, places=3)
         state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["last_worker_state"], "running")
+
+    def test_wait_job_rejects_conflict_when_result_appears_during_poll(self):
+        job = self.root / "ready-conflict"
+        job.mkdir()
+        target = job / "result.json"
+        clock = FakeClock()
+
+        def publish_during_sleep(seconds):
+            clock.sleep(seconds)
+            (job / "publisher.json").write_text(json.dumps({
+                "pid": 22222, "result_path": str(target),
+            }))
+            target.write_text("{}")
+
+        self.assertEqual(LOOP.wait_for_result_file(
+            target, 10, budget_deadline=None, now_fn=clock.now,
+            sleep_fn=publish_during_sleep, poll_step=1, job_pid=11111,
+            is_pid_alive_fn=lambda _pid: True,
+        ), "pid_conflict")
+
+    def test_wait_job_stops_when_explicit_pid_is_reused_during_probe(self):
+        for publish_result in (False, True):
+            with self.subTest(publish_result=publish_result):
+                job = self.root / f"reused-pid-{publish_result}"
+                job.mkdir()
+                target = job / "result.json"
+                publisher = job / "publisher.json"
+                clock = FakeClock()
+                diag = {}
+                probes = []
+
+                def write_publisher(start_token):
+                    publisher.write_text(json.dumps({
+                        "pid": 11111, "pid_lstart": start_token, "result_path": str(target),
+                    }))
+
+                def replace_publisher(pid, *, expected_lstart, timeout):
+                    probes.append((pid, expected_lstart))
+                    write_publisher("T2")
+                    if publish_result:
+                        target.write_text("{}")
+                    return False
+
+                write_publisher("T1")
+                self.assertEqual(LOOP.wait_for_result_file(
+                    target, 10, budget_deadline=None, now_fn=clock.now,
+                    sleep_fn=clock.sleep, poll_step=1, job_pid=11111, job_pid_lstart="T1",
+                    is_pid_alive_fn=replace_publisher, diag_out=diag,
+                ), "pid_conflict")
+                self.assertEqual(probes, [(11111, "T1")])
+                self.assertEqual(diag["conflict_pid"], 11111)
+                self.assertEqual(diag["conflict_lstart"], "T2")
+
+    def test_wait_job_worker_probe_cannot_return_after_quota_deadline(self):
+        job = self.root / "worker-probe-over-budget"
+        job.mkdir()
+        target = job / "result.json"
+        (job / "publisher.json").write_text(json.dumps({
+            "pid": 11111, "worker_pid": 22222, "result_path": str(target),
+        }))
+        clock = FakeClock()
+
+        def probe(pid, **_kwargs):
+            if pid == 11111:
+                return False
+            clock.sleep(2)
+            return True
+
+        self.assertEqual(LOOP.wait_for_result_file(
+            target, 10, budget_deadline=clock.now() + 1, now_fn=clock.now,
+            sleep_fn=clock.sleep, poll_step=1, is_pid_alive_fn=probe,
+        ), "budget_exhausted")
 
     def test_wait_job_corrupt_publisher_falls_back_and_mid_poll_conflict_fails(self):
         # Corrupt UTF-8 and NUL result_path fall back to result-file polling cleanly.

@@ -41,14 +41,15 @@ def query_process_identity(pid, *, timeout=None):
     except (OverflowError, OSError):
         return None, None
 
-    ps_timeout = None if timeout is None else max(0.05, float(timeout))
+    if timeout is not None and timeout <= 0:
+        return "UNKNOWN", None
     try:
         out = subprocess.check_output(
-            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
             text=True,
             stderr=subprocess.DEVNULL,
             env=_ps_env(),
-            timeout=ps_timeout,
+            timeout=timeout,
         ).strip()
     except subprocess.CalledProcessError:
         return None, None
@@ -70,17 +71,24 @@ def process_start_token(pid, *, timeout=2.0):
     return lstart
 
 
-def is_pid_alive(pid, *, expected_lstart=None, timeout=None):
+def _process_liveness(pid, *, expected_lstart=None, timeout=None):
     stat, lstart = query_process_identity(pid, timeout=timeout)
     if stat is None:
         return False
     if stat in ("UNKNOWN", "EPERM"):
-        return True
+        return None
     if stat.startswith("Z"):
         return False
-    if expected_lstart and lstart and lstart != expected_lstart:
-        return False
+    if expected_lstart:
+        if not lstart:
+            return None
+        if lstart != expected_lstart:
+            return False
     return True
+
+
+def is_pid_alive(pid, *, expected_lstart=None, timeout=None):
+    return _process_liveness(pid, expected_lstart=expected_lstart, timeout=timeout) is not False
 
 
 def call_liveness_probe(probe_fn, pid, *, expected_lstart=None, timeout=None):
@@ -88,7 +96,7 @@ def call_liveness_probe(probe_fn, pid, *, expected_lstart=None, timeout=None):
     try:
         sig = inspect.signature(probe_fn)
     except (TypeError, ValueError):
-        return bool(probe_fn(pid))
+        return probe_fn(pid)
     params = sig.parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs = {}
@@ -96,7 +104,7 @@ def call_liveness_probe(probe_fn, pid, *, expected_lstart=None, timeout=None):
         kwargs["expected_lstart"] = expected_lstart
     if has_var_kw or "timeout" in params:
         kwargs["timeout"] = timeout
-    return bool(probe_fn(pid, **kwargs))
+    return probe_fn(pid, **kwargs)
 
 
 def write_publisher_record(
@@ -109,6 +117,7 @@ def write_publisher_record(
     worker_pgid=None,
     worker_lstart=None,
     started_at=None,
+    destination=None,
 ):
     job = Path(job).resolve()
     payload = {
@@ -127,8 +136,9 @@ def write_publisher_record(
         payload["worker_lstart"] = worker_lstart
     tmp = job / f"publisher.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    tmp.rename(job / PUBLISHER_FILENAME)
-    return job / PUBLISHER_FILENAME
+    path = job / PUBLISHER_FILENAME if destination is None else destination
+    tmp.replace(path)
+    return path
 
 
 def read_publisher_record(result_path):
@@ -181,9 +191,11 @@ def inspect_worker_state(record, *, is_pid_alive_fn=is_pid_alive, timeout=None):
     if worker_pid is None:
         return None, "unknown"
     alive = call_liveness_probe(
-        is_pid_alive_fn,
+        _process_liveness if is_pid_alive_fn is is_pid_alive else is_pid_alive_fn,
         worker_pid,
         expected_lstart=record.get("worker_lstart"),
         timeout=timeout,
     )
+    if alive is None:
+        return worker_pid, "unknown"
     return worker_pid, ("running" if alive else "exited")

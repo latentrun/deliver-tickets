@@ -2,12 +2,19 @@
 """Publish a local Codex result for a coordinator waiting in another host."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -26,158 +33,165 @@ from job_liveness import (  # noqa: E402
 )
 
 CLAIM_FILENAME = ".claim"
-START_GO_TOKEN = b"GO"
-READY_OK_TOKEN = b"OK"
+CLAIM_LOCK_FILENAME = ".claim.lock"
+STARTING_CLAIM = {"version": 2, "state": "starting"}
+START_TIMEOUT = 15.0
+READY, GO, STARTED, START_FAILED = b"R", b"G", b"S", b"F"
+JOB_OUTPUTS = ("events.jsonl", "stderr.log", "summary.txt", "result.tmp", "result.json")
 
 
-def _read_claim_record(claim_path):
+def _read_claim_record(job):
     try:
-        data = json.loads(claim_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return json.loads((job / CLAIM_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
 
 
 def _write_claim_state(job, payload):
     tmp = job / f"{CLAIM_FILENAME}.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    tmp.rename(job / CLAIM_FILENAME)
+    tmp.replace(job / CLAIM_FILENAME)
 
 
-def _is_recoverable_abandoned_claim(job):
-    """Return True only when .claim proves startup aborted before worker launch."""
-    if (job / "events.jsonl").exists() or (job / "result.json").exists():
-        return False
-    claim = _read_claim_record(job / CLAIM_FILENAME)
-    if not claim or claim.get("state") != "starting":
-        return False
-    starter_pid, err = parse_pid(claim.get("starter_pid"), "claim starter_pid")
-    if err is not None or starter_pid is None:
-        return False
-    if is_pid_alive(starter_pid, expected_lstart=claim.get("starter_lstart")):
-        return False
-    pub_path = job / PUBLISHER_FILENAME
-    if pub_path.exists():
-        pub = read_publisher_record(job / "result.json")
-        if pub is None:
-            return False
-        if is_pid_alive(pub["pid"], expected_lstart=pub.get("pid_lstart")):
-            return False
-        worker_pid = pub.get("worker_pid")
-        if worker_pid is not None and is_pid_alive(
-            worker_pid, expected_lstart=pub.get("worker_lstart")
-        ):
-            return False
-    return True
-
-
-def claim_job_dir(job, *, state="starting"):
-    """Atomically claim exclusive ownership of a fresh or empty job directory."""
-    job = Path(job).resolve()
-    job.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(job, 0o700)
-    claim_path = job / CLAIM_FILENAME
-
-    for _attempt in range(2):
-        for existing in ("events.jsonl", "result.json"):
-            if (job / existing).exists():
-                raise FileExistsError(f"Job directory already claimed: {job}")
-        if not claim_path.exists() and (job / PUBLISHER_FILENAME).exists():
-            raise FileExistsError(f"Job directory already claimed: {job}")
-        try:
-            fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            if _is_recoverable_abandoned_claim(job):
-                _release_claim_files(job)
-                continue
-            raise FileExistsError(f"Job directory already claimed: {job}") from None
-        payload = {
-            "state": state,
-            "starter_pid": os.getpid(),
-            "starter_lstart": process_start_token(os.getpid()),
-            "claimed_at": time.time(),
-        }
-        try:
-            os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        return claim_path
-    raise FileExistsError(f"Job directory already claimed: {job}")
-
-
-def _release_claim_files(job, *, remove_logs=False):
-    names = [PUBLISHER_FILENAME, CLAIM_FILENAME]
-    if remove_logs:
-        names.extend(["events.jsonl", "stderr.log"])
+def _remove_files(job, *names):
     for name in names:
-        try:
-            (job / name).unlink()
-        except OSError:
-            pass
+        (job / name).unlink(missing_ok=True)
 
 
-def _close_fd_quiet(fd):
-    if fd is not None:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+def _is_starting_claim(claim):
+    return isinstance(claim, dict) and all(claim.get(key) == value for key, value in STARTING_CLAIM.items())
 
 
-def _read_all_fd(fd):
-    chunks = []
+def _rollback_starting_claim(job):
+    claim = _read_claim_record(job)
+    if not _is_starting_claim(claim):
+        return
+    stage_name = claim.get("staging")
+    if (
+        isinstance(stage_name, str) and stage_name.startswith(".prepare-")
+        and Path(stage_name).name == stage_name
+    ):
+        staging = job / stage_name
+        if not staging.is_symlink() and staging.is_dir():
+            for name in ("events.jsonl", "stderr.log", PUBLISHER_FILENAME):
+                public = job / name
+                try:
+                    owned = os.path.samestat((staging / name).lstat(), public.lstat())
+                except FileNotFoundError:
+                    continue
+                if owned:
+                    public.unlink()
+            shutil.rmtree(staging)
+    _remove_files(job, CLAIM_FILENAME)
+
+
+def _legacy_claim_was_abandoned(job, claim):
+    if not isinstance(claim, dict) or claim.get("version") is not None or claim.get("state") != "starting":
+        return False
+    if any(os.path.lexists(job / name) for name in JOB_OUTPUTS):
+        return False
+    pid, _ = parse_pid(claim.get("starter_pid"), "claim starter_pid")
+    # Older claims may contain a start time generated in the launcher's local
+    # timezone. A live numeric PID is enough to prevent reclaiming such claims.
+    if pid is None or is_pid_alive(pid, timeout=2.0):
+        return False
+    if not os.path.lexists(job / PUBLISHER_FILENAME):
+        return True
+    record = read_publisher_record(job / "result.json")
+    return (
+        record is not None
+        and not is_pid_alive(record["pid"], timeout=2.0)
+        and (record.get("worker_pid") is None or not is_pid_alive(record["worker_pid"], timeout=2.0))
+    )
+
+
+@contextmanager
+def _job_claim(job, *, rollback_on_exit=True):
+    job.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Never unlink this inode. The launcher and detached publisher share the
+    # same open file description, so the lock survives launcher exit.
+    fd = os.open(job / CLAIM_LOCK_FILENAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        while True:
-            chunk = os.read(fd, 256)
-            if not chunk:
-                break
-            chunks.append(chunk)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FileExistsError(f"Job directory already claimed: {job}") from None
+        os.chmod(job, 0o700)
+        claim = _read_claim_record(job)
+        if _is_starting_claim(claim):
+            _rollback_starting_claim(job)
+        elif _legacy_claim_was_abandoned(job, claim):
+            _remove_files(job, PUBLISHER_FILENAME, CLAIM_FILENAME)
+        if os.path.lexists(job / CLAIM_FILENAME):
+            raise FileExistsError(f"Job directory already claimed: {job}")
+        _verify_no_published_output(job)
+        _write_claim_state(job, STARTING_CLAIM)
+        try:
+            yield fd
+        finally:
+            if rollback_on_exit:
+                _rollback_starting_claim(job)
     finally:
-        _close_fd_quiet(fd)
-    return b"".join(chunks)
+        os.close(fd)
 
 
-def _send_ready(fd, payload):
-    if fd is None:
-        return None
+def _verify_no_published_output(job):
+    if any(os.path.lexists(job / name) for name in (*JOB_OUTPUTS, PUBLISHER_FILENAME)):
+        raise FileExistsError(f"Job directory already contains run artifacts: {job}")
+
+
+@contextmanager
+def _launcher_log(job):
+    path = job / "launcher.log"
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "ab") as log:
+        if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+            raise ValueError(f"Launcher log is not a regular file: {path}")
+        yield log
+
+
+def _expect_startup_message(channel, expected, deadline, description):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Timed out waiting for {description}")
+    channel.settimeout(remaining)
     try:
-        os.write(fd, payload)
-    except OSError:
-        pass
-    finally:
-        _close_fd_quiet(fd)
-    return None
+        message = channel.recv(1)
+    except TimeoutError:
+        raise TimeoutError(f"Timed out waiting for {description}") from None
+    allowed = expected if isinstance(expected, tuple) else (expected,)
+    if message not in allowed:
+        raise OSError(f"Detached job failed during {description}; see launcher.log and stderr.log")
+    return message
 
 
-def _reap_unconfirmed_child(proc):
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+def _reap_unconfirmed_publisher(proc):
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        proc.wait(timeout=5)
+        proc.kill()
+        proc.wait()
 
 
 def _terminate_and_reap_worker(worker):
-    if worker.poll() is None:
+    if worker.returncode is not None:
+        return worker.returncode
+    # Signal the owned group before reaping the leader, even if it has
+    # already exited and left children in its group.
+    try:
         try:
-            worker.kill()
-        except OSError:
+            os.killpg(worker.pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
-    worker.wait()
+        except PermissionError:
+            # Darwin can reject a group signal when the leader is exiting.
+            worker.kill()
+    finally:
+        worker.wait()
+    return worker.returncode
 
 
-def start(job, worktree, prompt, options):
+def start(job, worktree, prompt, options, *, startup_timeout=START_TIMEOUT):
     job = Path(job).resolve()
     worktree = Path(worktree).resolve()
     prompt = Path(prompt).resolve()
@@ -186,158 +200,107 @@ def start(job, worktree, prompt, options):
     if not prompt.is_file():
         raise ValueError(f"Prompt file not found: {prompt}")
 
-    claim_job_dir(job, state="starting")
-    go_r = go_w = ready_r = ready_w = None
-    proc = None
-    confirmed = False
-    try:
-        go_r, go_w = os.pipe()
-        ready_r, ready_w = os.pipe()
-        os.set_inheritable(go_r, True)
-        os.set_inheritable(go_w, False)
-        os.set_inheritable(ready_r, False)
-        os.set_inheritable(ready_w, True)
-        command = [
-            sys.executable,
-            "-B",
-            str(Path(__file__).resolve()),
-            "run",
-            "--detached-fd",
-            str(go_r),
-            "--ready-fd",
-            str(ready_w),
-            str(job),
-            str(worktree),
-            str(prompt),
-            *options,
-        ]
-        launcher_log = job / "launcher.log"
-        with launcher_log.open("ab") as log_handle:
-            proc = subprocess.Popen(
-                command,
-                cwd=worktree,
-                stdin=subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                pass_fds=(go_r, ready_w),
-                close_fds=True,
-            )
-        _close_fd_quiet(go_r)
-        go_r = None
-        _close_fd_quiet(ready_w)
-        ready_w = None
+    with _job_claim(job, rollback_on_exit=False) as lock_fd:
+        proc = None
+        go_attempted = False
+        try:
+            parent, child = socket.socketpair()
+            with parent, child:
+                deadline = time.monotonic() + startup_timeout
+                command = [
+                    sys.executable, "-B", str(Path(__file__).resolve()), "run",
+                    "--startup-fd", str(child.fileno()), "--claim-fd", str(lock_fd),
+                    str(job), str(worktree), str(prompt), *options,
+                ]
+                with _launcher_log(job) as log_handle:
+                    proc = subprocess.Popen(
+                        command, cwd=worktree, stdin=subprocess.DEVNULL, stdout=log_handle,
+                        stderr=subprocess.STDOUT, start_new_session=True,
+                        pass_fds=(child.fileno(), lock_fd),
+                    )
+                child.close()
+                _expect_startup_message(parent, READY, deadline, "publisher readiness")
+                # Once GO may have been delivered, only the publisher can
+                # distinguish a failed setup from a task that has committed.
+                go_attempted = True
+                parent.sendall(GO)
+                launch = _expect_startup_message(parent, (STARTED, START_FAILED), deadline, "worker launch")
+        except BaseException:
+            if not go_attempted:
+                if proc is not None:
+                    _reap_unconfirmed_publisher(proc)
+                _rollback_starting_claim(job)
+            raise
+        finally:
+            if go_attempted:
+                # The CLI can exit immediately. An in-process caller should
+                # still reap its detached publisher when that process exits.
+                threading.Thread(target=proc.wait, daemon=True).start()
 
-        pid_lstart = process_start_token(proc.pid)
-        publisher_path = write_publisher_record(
-            job,
-            pid=proc.pid,
-            pgid=proc.pid,
-            pid_lstart=pid_lstart,
-        )
-        os.write(go_w, START_GO_TOKEN)
-        _close_fd_quiet(go_w)
-        go_w = None
-
-        reply = _read_all_fd(ready_r)
-        ready_r = None
-        if reply != READY_OK_TOKEN:
-            detail = reply.decode("utf-8", errors="replace").strip() or "child exited before ready"
-            raise OSError(f"Detached job failed during initialization: {detail}")
-        confirmed = True
-    except BaseException:
-        _close_fd_quiet(go_r)
-        _close_fd_quiet(go_w)
-        _close_fd_quiet(ready_r)
-        _close_fd_quiet(ready_w)
-        if proc is not None and not confirmed:
-            _reap_unconfirmed_child(proc)
-        if not confirmed:
-            _release_claim_files(job, remove_logs=True)
-        raise
-
-    record = read_publisher_record(job / "result.json") or {}
-    response = {
-        "status": "started",
-        "pid": proc.pid,
-        "job": str(job),
-        "result_path": str((job / "result.json").resolve()),
-        "publisher_path": str(publisher_path),
-    }
-    if record.get("worker_pid") is not None:
-        response["worker_pid"] = record["worker_pid"]
-    return response
+        record = read_publisher_record(job / "result.json") or {}
+        response = {
+            "status": "started" if launch == STARTED else "failed",
+            "pid": proc.pid,
+            "job": str(job),
+            "result_path": str(job / "result.json"),
+            "publisher_path": str(job / PUBLISHER_FILENAME),
+        }
+        if record.get("worker_pid") is not None:
+            response["worker_pid"] = record["worker_pid"]
+        return response
 
 
-def publish(job, worktree, prompt, options, *, already_claimed=False, ready_fd=None):
+def publish(job, worktree, prompt, options, *, startup=None):
     job = Path(job).resolve()
+    ownership = _job_claim(job) if startup is None else nullcontext()
+    with ownership:
+        try:
+            return _publish_claimed(job, worktree, prompt, options, startup)
+        finally:
+            if startup is not None:
+                _rollback_starting_claim(job)
+
+
+def _publish_claimed(job, worktree, prompt, options, startup):
     stdout = job / "events.jsonl"
     summary = job / "summary.txt"
     resume = options[:1] == ["resume"]
     mode, flags = (options[:1], options[1:]) if resume else ([], options)
     command = ["codex", "exec", *mode, "--json", "-o", str(summary), *flags, "-"]
 
-    if not already_claimed:
-        claim_job_dir(job, state="running")
-    else:
-        job.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(job, 0o700)
+    preparation = tempfile.TemporaryDirectory(prefix=".prepare-", dir=job)
+    with preparation as directory:
+        prepared = Path(directory)
+        _write_claim_state(job, {**STARTING_CLAIM, "staging": prepared.name})
+        try:
+            with (
+                prompt.open("rb") as request,
+                (prepared / stdout.name).open("xb") as events,
+                (prepared / "stderr.log").open("xb") as diagnostics,
+            ):
+                _verify_no_published_output(job)
+                if startup is not None:
+                    startup.settimeout(START_TIMEOUT)
+                    startup.sendall(READY)
+                    _expect_startup_message(startup, GO, time.monotonic() + START_TIMEOUT, "authorization")
+                    _verify_no_published_output(job)
 
-    try:
-        existing = read_publisher_record(job / "result.json")
-        started_at = existing.get("started_at") if existing else time.time()
-        pid = os.getpid()
-        pgid = os.getpgrp() if hasattr(os, "getpgrp") else pid
-        pid_lstart = process_start_token(pid)
-        write_publisher_record(
-            job,
-            pid=pid,
-            pgid=pgid,
-            pid_lstart=pid_lstart,
-            started_at=started_at,
-        )
-
-        with prompt.open("rb") as request, stdout.open("xb") as events:
-            with (job / "stderr.log").open("xb") as diagnostics:
-                try:
-                    worker = subprocess.Popen(
-                        command, cwd=worktree, stdin=request, stdout=events, stderr=diagnostics
-                    )
-                except OSError as error:
-                    diagnostics.write(f"{error}\n".encode())
-                    _write_claim_state(job, {"state": "running", "pid": pid})
-                    ready_fd = _send_ready(ready_fd, READY_OK_TOKEN)
-                    status = 1
-                else:
-                    try:
-                        try:
-                            worker_pgid = os.getpgid(worker.pid)
-                        except OSError:
-                            worker_pgid = pgid
-                        worker_lstart = process_start_token(worker.pid)
-                        write_publisher_record(
-                            job,
-                            pid=pid,
-                            pgid=pgid,
-                            pid_lstart=pid_lstart,
-                            worker_pid=worker.pid,
-                            worker_pgid=worker_pgid,
-                            worker_lstart=worker_lstart,
-                            started_at=started_at,
-                        )
-                        _write_claim_state(
-                            job, {"state": "running", "pid": pid, "worker_pid": worker.pid}
-                        )
-                        ready_fd = _send_ready(ready_fd, READY_OK_TOKEN)
-                        status = worker.wait()
-                    except BaseException:
-                        _terminate_and_reap_worker(worker)
-                        raise
-    except BaseException as error:
-        ready_fd = _send_ready(ready_fd, f"ERR:{error}".encode("utf-8", errors="replace"))
-        raise
-    finally:
-        _close_fd_quiet(ready_fd)
+                publisher = {
+                    "pid": os.getpid(),
+                    "pgid": os.getpgrp(),
+                    "pid_lstart": process_start_token(os.getpid()),
+                    "started_at": time.time(),
+                }
+                # Keep the staging links until commit. Rollback can then
+                # distinguish these files from another producer's files.
+                os.link(prepared / stdout.name, stdout)
+                os.link(prepared / "stderr.log", job / "stderr.log")
+                status, worker_started = _run_worker(
+                    job, command, publisher, startup, prepared,
+                    cwd=worktree, stdin=request, stdout=events, stderr=diagnostics,
+                )
+        finally:
+            _rollback_starting_claim(job)
 
     thread_id = None
     terminal = None
@@ -363,7 +326,105 @@ def publish(job, worktree, prompt, options, *, already_claimed=False, ready_fd=N
     pending = job / "result.tmp"
     pending.write_text(json.dumps(result) + "\n", encoding="utf-8")
     pending.rename(job / "result.json")
+    if startup is not None and not worker_started:
+        _send_startup_status(startup, START_FAILED)
     return result
+
+
+def _commit_worker_launch(job, staging, publisher, **worker):
+    record = write_publisher_record(job, **publisher, **worker, destination=staging / PUBLISHER_FILENAME)
+    os.link(record, job / PUBLISHER_FILENAME)
+    _write_claim_state(job, {"version": 2, "state": "running", "pid": publisher["pid"]})
+    shutil.rmtree(staging)
+
+
+def _run_worker(job, command, publisher, startup, staging, *, cwd, stdin, stdout, stderr):
+    # The supervisor waits for GO. A crash before commit closes the channel
+    # without invoking Codex, so the staged claim can safely be recovered.
+    parent, child = socket.socketpair()
+    with parent, child:
+        try:
+            worker = subprocess.Popen(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "--exec-worker",
+                 str(child.fileno()), *command],
+                cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
+                start_new_session=True, pass_fds=(child.fileno(),),
+            )
+        except OSError as error:
+            stderr.write(f"{error}\n".encode())
+            _commit_worker_launch(job, staging, publisher)
+            return 1, False
+        try:
+            child.close()
+            try:
+                _expect_startup_message(parent, READY, time.monotonic() + START_TIMEOUT, "worker readiness")
+            except OSError as error:
+                stderr.write(f"{error}\n".encode())
+                status = _terminate_and_reap_worker(worker)
+                _commit_worker_launch(job, staging, publisher)
+                return status, False
+
+            _commit_worker_launch(
+                job, staging, publisher, worker_pid=worker.pid, worker_pgid=worker.pid,
+                worker_lstart=process_start_token(worker.pid),
+            )
+            parent.settimeout(START_TIMEOUT)
+            try:
+                parent.sendall(GO)
+            except BrokenPipeError as error:
+                stderr.write(f"{error}\n".encode())
+                return _terminate_and_reap_worker(worker), False
+            with parent.makefile("rb") as reply:
+                raw_pid = reply.readline(32).strip()
+            if raw_pid == b"failed":
+                return worker.wait(), False
+            codex_pid, _ = parse_pid(int(raw_pid) if raw_pid.isdigit() else None, "Codex pid")
+            if codex_pid is None:
+                stderr.write(b"Worker supervisor closed before confirming launch.\n")
+                return _terminate_and_reap_worker(worker), False
+            write_publisher_record(
+                job, **publisher, worker_pid=codex_pid, worker_pgid=worker.pid,
+                worker_lstart=process_start_token(codex_pid),
+            )
+            if startup is not None:
+                _send_startup_status(startup, STARTED)
+            return worker.wait(), True
+        except BaseException:
+            _terminate_and_reap_worker(worker)
+            raise
+
+
+def _send_startup_status(startup, status):
+    try:
+        startup.sendall(status)
+    except OSError:
+        # Losing the launcher after GO does not cancel a committed task.
+        pass
+
+
+def _exec_worker(fd, command):
+    with socket.socket(fileno=fd) as gate:
+        gate.sendall(READY)
+        if gate.recv(1) != GO:
+            return 1
+        try:
+            worker = subprocess.Popen(command)
+        except OSError as error:
+            print(f"{command[0]}: {error}", file=sys.stderr)
+            _send_startup_status(gate, b"failed\n")
+            return 1
+        # Acknowledge only after the native spawn has returned. A supervisor
+        # killed before this point closes the socket without a success reply.
+        _send_startup_status(gate, f"{worker.pid}\n".encode("ascii"))
+
+    status = worker.wait()
+    if status < 0:
+        # Keep the native subprocess return code visible to the publisher.
+        signum = -status
+        if signum != signal.SIGKILL:
+            signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    return status
 
 
 def wait(
@@ -382,6 +443,10 @@ def wait(
             return json.loads(result.read_text(encoding="utf-8"))
         return {"status": "timeout"}
 
+    def read_result():
+        payload = json.loads(result.read_text(encoding="utf-8"))
+        return {"status": "timeout"} if now_fn() >= deadline else payload
+
     while True:
         current = now_fn()
         if current >= deadline:
@@ -389,12 +454,11 @@ def wait(
         if result.is_file():
             if now_fn() >= deadline:
                 return {"status": "timeout"}
-            return json.loads(result.read_text(encoding="utf-8"))
-        remaining = deadline - current
+            return read_result()
+        record = read_publisher_record(result)
+        remaining = deadline - now_fn()
         if remaining <= 0:
             return {"status": "timeout"}
-
-        record = read_publisher_record(result)
         if record is not None:
             alive = call_liveness_probe(
                 is_pid_alive_fn,
@@ -409,15 +473,25 @@ def wait(
                 if result.is_file():
                     if now_fn() >= deadline:
                         return {"status": "timeout"}
-                    return json.loads(result.read_text(encoding="utf-8"))
-                worker_remaining = deadline - after_probe
+                    return read_result()
+                latest = read_publisher_record(result)
+                if latest is not None and (
+                    latest["pid"] != record["pid"]
+                    or (latest.get("pid_lstart") and record.get("pid_lstart")
+                        and latest["pid_lstart"] != record["pid_lstart"])
+                ):
+                    sleep_fn(min(1, max(0, deadline - now_fn())))
+                    continue
+                worker_remaining = deadline - now_fn()
                 if worker_remaining <= 0:
                     return {"status": "timeout"}
                 worker_pid, worker_state = inspect_worker_state(
-                    record,
+                    latest if latest is not None else record,
                     is_pid_alive_fn=is_pid_alive_fn,
                     timeout=worker_remaining,
                 )
+                if now_fn() >= deadline:
+                    return {"status": "timeout"}
                 return {
                     "status": "job_exited",
                     "pid": record["pid"],
@@ -431,15 +505,22 @@ def wait(
         sleep_fn(min(1, remaining))
 
 
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main():
+    if len(sys.argv) >= 4 and sys.argv[1] == "--exec-worker":
+        return _exec_worker(int(sys.argv[2]), sys.argv[3:])
+
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     start_parser = actions.add_parser(
         "start", help="Start a detached Codex job in a new session and publish its PID"
     )
     run_parser = actions.add_parser("run", help="Run Codex from a trusted host terminal")
-    run_parser.add_argument("--detached-fd", type=int, default=None, help=argparse.SUPPRESS)
-    run_parser.add_argument("--ready-fd", type=int, default=None, help=argparse.SUPPRESS)
+    run_parser.add_argument("--startup-fd", type=int, help=argparse.SUPPRESS)
+    run_parser.add_argument("--claim-fd", type=int, help=argparse.SUPPRESS)
     for sub in (start_parser, run_parser):
         sub.add_argument("job", type=Path, help="Fresh private job directory, created if missing")
         sub.add_argument("worktree", type=Path)
@@ -453,21 +534,23 @@ def main():
         if args.action == "start":
             result = start(args.job, args.worktree, args.prompt, args.codex_options)
         elif args.action == "run":
-            already_claimed = False
-            if args.detached_fd is not None:
-                token = _read_all_fd(args.detached_fd)
-                if token != START_GO_TOKEN:
-                    _close_fd_quiet(args.ready_fd)
-                    return 1
-                already_claimed = True
-            result = publish(
-                args.job,
-                args.worktree,
-                args.prompt,
-                args.codex_options,
-                already_claimed=already_claimed,
-                ready_fd=args.ready_fd,
-            )
+            # Bypass Popen.wait's KeyboardInterrupt grace wait, which can
+            # reap the group leader before the interruption handler signals
+            # remaining processes in that group.
+            signal.signal(signal.SIGINT, _exit_on_signal)
+            signal.signal(signal.SIGTERM, _exit_on_signal)
+            if args.startup_fd is None and args.claim_fd is None:
+                result = publish(args.job, args.worktree, args.prompt, args.codex_options)
+            elif args.startup_fd is not None and args.claim_fd is not None:
+                with (
+                    os.fdopen(args.claim_fd, "rb"),
+                    socket.socket(fileno=args.startup_fd) as startup,
+                ):
+                    result = publish(
+                        args.job, args.worktree, args.prompt, args.codex_options, startup=startup
+                    )
+            else:
+                raise ValueError("Both internal startup descriptors are required")
         else:
             result = wait(args.job, args.timeout)
     except (OSError, ValueError) as error:
