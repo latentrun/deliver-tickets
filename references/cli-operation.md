@@ -29,6 +29,18 @@ jq -cn --rawfile content "$prompt_file" '{event:"user",message:{content:$content
 
 Apply the role's permissions to that invocation. Keep event logs outside the worktree or in an ignored local path.
 
+### Codex implementation review
+
+In the initial implementation brief for each new Codex ticket, instruct the implementer to test and self-check the change, commit the candidate locally, then spawn one native Codex subagent with fresh context for one round of code review. The development session owns delegation, fixes, and retesting in the same task worktree and implementation job. Scale review depth to the diff. The coordinator obtains the independent cross-model review for the handed-off candidate in [step 3](../SKILL.md#deliver-one-ticket).
+
+Give the subagent the approved ticket or snapshot, repository rules, relevant spec, base and candidate SHAs, and the test evidence. Ask it to read the full base-to-candidate diff and report concrete findings or state that it found none. Ask for severity, location, user impact, and evidence, with attention to unmet requirements, regressions, and test gaps. Give it source material free of the author's conclusions or expected findings.
+
+Limit the subagent to reading the task worktree, its Git history, and the supplied credential-free review materials. Prohibit filesystem and Git writes, external mutations such as tracker or network writes and container changes, and access to credentials. Native subagents inherit the parent's sandbox and approval policy, so a full-access parent relies on these instructions for the subagent's read-only work. The parent verifies a clean worktree and checks HEAD before and after the review. Report unexpected changes as a blocker. [Codex subagent permissions](https://developers.openai.com/codex/subagents/#approvals-and-sandbox-controls)
+
+Wait for the result in the implementation session. Fix confirmed in-scope P0/P1 findings and unmet acceptance criteria, rerun affected checks, and commit the repairs. Hand back the candidate after this round once blockers are resolved. Record the reviewed SHA, findings and dispositions, repeat checks, and final SHA in the implementation evidence. Route confirmed nonblocking P2/P3 findings to the coordinator for follow-up. For later cross-model repairs, rerun affected checks and have the coordinator send the new candidate directly back to the original cross-model reviewer when available.
+
+If delegation is interrupted, resume the implementation and recover the existing review result where available. If the subagent cannot return a usable result, keep the ticket in implementation and report the pending review and reason through the existing recovery path.
+
 ## Review
 
 Start from a committed candidate with a clean worktree and run the [review preflight](acceptance.md#review-preflight). Set read-only and a noninteractive approval policy explicitly for both new and resumed review runs:

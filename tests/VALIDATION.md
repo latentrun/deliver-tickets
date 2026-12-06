@@ -45,3 +45,9 @@ The bundled bridge completed a live run with AGY in `accept-edits` mode and term
 The Codex 0.173.0 app server discovered the repository-scoped skill with `disable-model-invocation: true` and `agents/openai.yaml` present. The generic `quick_validate.py` helper rejected the AGY frontmatter extension because its field allowlist does not include that key. The frontmatter follows the [Antigravity skill manifest documentation](https://antigravity.google/docs/build-plugins/). AGY 1.5.24 ran a synthetic skill with the same field through its explicit slash command.
 
 AGY 1.5.24 accepted a JSON user event with the two stream flags alone and rejected a bare `--print` with an argument error. A live read-only Codex bridge run started with an absent job directory and produced a terminal result and the expected marker.
+
+## Codex implementation review
+
+- Codex CLI 0.174.0 ran one implementation job against a synthetic title formatter. After three passing tests, the implementer launched one native subagent. It found that exact-width titles were truncated. The same implementation session reproduced the defect with a regression test, committed the repair, and passed all four tests.
+- A simulated cross-model reviewer checked 66 title and width combinations. The acceptance script rejected a missing verdict and a verdict for the pre-repair SHA, then accepted the simulated verdict for the repaired SHA.
+- A legacy simulation used the existing `--wait 10m --max-wait 12h --prompt` invocation. The loop waited for the one already-dispatched job, resumed the same coordinator session, and accepted the original handoff shape. The 101 existing unit tests passed.

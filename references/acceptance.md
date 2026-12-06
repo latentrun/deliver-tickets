@@ -6,6 +6,8 @@ Keep one current `handoff.json` per ticket inside its task worktree. Prefer a pr
 
 The coordinator is the sole writer of the record. Persist a finished phase's result before advancing the phase. Use `implementation`, `verification`, `review`, or `delivery` for `phase` and `pending`, `running`, `blocked`, or `done` for `status`. On resume, read the recorded phase and pending job before launching work. Add session IDs, result paths, or a blocker and next action when needed for recovery. Set unavailable candidate, verification, or review records to `null`.
 
+Resume already dispatched work from its saved brief and recorded phase, including later repairs for that ticket. Apply the Codex implementation review to newly dispatched tickets. Keep its result in the implementation evidence and reserve `review` for the cross-model verdict. Existing handoffs and job results can be read as recorded.
+
 When the reviewer lacks access to the external ticket, save its source URL, approved ticket text, and relevant approved comments in `ticket.md` in the ignored handoff directory. Link this snapshot as `task.ticket_snapshot`, relative to the handoff directory, and refresh it when the approved scope or acceptance criteria change.
 
 ```json
