@@ -5,149 +5,222 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-PUBLISHER_FILENAME = "publisher.json"
+from job_liveness import (  # noqa: E402
+    PUBLISHER_FILENAME,
+    call_liveness_probe,
+    inspect_worker_state,
+    is_pid_alive,
+    process_start_token,
+    read_publisher_record,
+    write_publisher_record,
+)
+
+CLAIM_FILENAME = ".claim"
+START_GO_TOKEN = b"GO"
 
 
-def detach_session():
-    """Move this process into its own POSIX session/process group when possible."""
-    if hasattr(os, "setsid"):
+def claim_job_dir(job):
+    """Atomically claim exclusive ownership of a fresh or empty job directory."""
+    job = Path(job).resolve()
+    job.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(job, 0o700)
+    for existing in (CLAIM_FILENAME, "events.jsonl", "result.json", PUBLISHER_FILENAME):
+        if (job / existing).exists():
+            raise FileExistsError(f"Job directory already claimed: {job}")
+    claim_path = job / CLAIM_FILENAME
+    try:
+        fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise FileExistsError(f"Job directory already claimed: {job}") from None
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    return claim_path
+
+
+def _release_claim_files(job):
+    for name in (PUBLISHER_FILENAME, CLAIM_FILENAME):
         try:
-            os.setsid()
-        except OSError:
+            (job / name).unlink()
+        except FileNotFoundError:
             pass
 
 
-def write_publisher(job, *, pid, pgid=None):
-    payload = {
-        "pid": pid,
-        "pgid": pid if pgid is None else pgid,
-        "started_at": time.time(),
-        "result_path": str(job / "result.json"),
-    }
-    tmp = job / f"publisher.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    tmp.rename(job / PUBLISHER_FILENAME)
-    return job / PUBLISHER_FILENAME
-
-
-def read_publisher_pid(job):
-    publisher = job / PUBLISHER_FILENAME
-    if not publisher.is_file():
-        return None
+def _read_confirmation_fd(fd):
+    chunks = []
     try:
-        data = json.loads(publisher.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    pid = data.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return None
-    recorded = data.get("result_path")
-    if isinstance(recorded, str) and recorded.strip():
-        if Path(recorded).resolve() != (job / "result.json").resolve():
-            return None
-    return pid
+        while True:
+            chunk = os.read(fd, 16)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
 
 
-def is_pid_alive(pid):
+def _reap_unconfirmed_child(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    try:
-        out = subprocess.check_output(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except subprocess.CalledProcessError:
-        return False
-    except OSError:
-        return True
-    if not out:
-        return False
-    return not out.startswith("Z")
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait(timeout=5)
 
 
 def start(job, worktree, prompt, options):
-    job = job.resolve()
-    worktree = worktree.resolve()
-    prompt = prompt.resolve()
+    job = Path(job).resolve()
+    worktree = Path(worktree).resolve()
+    prompt = Path(prompt).resolve()
     if not worktree.is_dir():
         raise ValueError(f"Worktree directory not found: {worktree}")
     if not prompt.is_file():
         raise ValueError(f"Prompt file not found: {prompt}")
-    if (
-        (job / "events.jsonl").exists()
-        or (job / "result.json").exists()
-        or (job / PUBLISHER_FILENAME).exists()
-    ):
-        raise FileExistsError(f"Job directory already contains run artifacts: {job}")
 
-    job.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(job, 0o700)
-    command = [
-        sys.executable,
-        "-B",
-        str(Path(__file__).resolve()),
-        "run",
-        str(job),
-        str(worktree),
-        str(prompt),
-        *options,
-    ]
-    launcher_log = job / "launcher.log"
-    with launcher_log.open("ab") as log_handle:
-        proc = subprocess.Popen(
-            command,
-            cwd=worktree,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
+    claim_job_dir(job)
+    go_r, go_w = os.pipe()
+    proc = None
+    confirmed = False
+    try:
+        os.set_inheritable(go_r, True)
+        os.set_inheritable(go_w, False)
+        command = [
+            sys.executable,
+            "-B",
+            str(Path(__file__).resolve()),
+            "run",
+            "--detached-fd",
+            str(go_r),
+            str(job),
+            str(worktree),
+            str(prompt),
+            *options,
+        ]
+        launcher_log = job / "launcher.log"
+        with launcher_log.open("ab") as log_handle:
+            proc = subprocess.Popen(
+                command,
+                cwd=worktree,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(go_r,),
+                close_fds=True,
+            )
+        os.close(go_r)
+        go_r = None
+
+        pid_lstart = process_start_token(proc.pid)
+        publisher_path = write_publisher_record(
+            job,
+            pid=proc.pid,
+            pgid=proc.pid,
+            pid_lstart=pid_lstart,
         )
-    publisher_path = write_publisher(job, pid=proc.pid, pgid=proc.pid)
+        os.write(go_w, START_GO_TOKEN)
+        os.close(go_w)
+        go_w = None
+        confirmed = True
+    except BaseException:
+        if go_r is not None:
+            try:
+                os.close(go_r)
+            except OSError:
+                pass
+        if go_w is not None:
+            try:
+                os.close(go_w)
+            except OSError:
+                pass
+        if proc is not None and not confirmed:
+            _reap_unconfirmed_child(proc)
+        if not confirmed:
+            _release_claim_files(job)
+        raise
+
     return {
         "status": "started",
         "pid": proc.pid,
         "job": str(job),
-        "result_path": str(job / "result.json"),
+        "result_path": str((job / "result.json").resolve()),
         "publisher_path": str(publisher_path),
     }
 
 
-def publish(job, worktree, prompt, options):
-    job = job.resolve()
+def publish(job, worktree, prompt, options, *, already_claimed=False):
+    job = Path(job).resolve()
     stdout = job / "events.jsonl"
     summary = job / "summary.txt"
     resume = options[:1] == ["resume"]
     mode, flags = (options[:1], options[1:]) if resume else ([], options)
     command = ["codex", "exec", *mode, "--json", "-o", str(summary), *flags, "-"]
 
-    job.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(job, 0o700)
-    pgid = os.getpgrp() if hasattr(os, "getpgrp") else os.getpid()
-    write_publisher(job, pid=os.getpid(), pgid=pgid)
+    if not already_claimed:
+        claim_job_dir(job)
+    else:
+        job.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(job, 0o700)
+
+    existing = read_publisher_record(job / "result.json")
+    started_at = existing.get("started_at") if existing else time.time()
+    pid = os.getpid()
+    pgid = os.getpgrp() if hasattr(os, "getpgrp") else pid
+    pid_lstart = process_start_token(pid)
+    write_publisher_record(
+        job,
+        pid=pid,
+        pgid=pgid,
+        pid_lstart=pid_lstart,
+        started_at=started_at,
+    )
+
     with prompt.open("rb") as request, stdout.open("xb") as events:
         with (job / "stderr.log").open("xb") as diagnostics:
             try:
-                status = subprocess.run(
+                worker = subprocess.Popen(
                     command, cwd=worktree, stdin=request, stdout=events, stderr=diagnostics
-                ).returncode
+                )
             except OSError as error:
                 diagnostics.write(f"{error}\n".encode())
                 status = 1
+            else:
+                try:
+                    worker_pgid = os.getpgid(worker.pid)
+                except OSError:
+                    worker_pgid = pgid
+                worker_lstart = process_start_token(worker.pid)
+                write_publisher_record(
+                    job,
+                    pid=pid,
+                    pgid=pgid,
+                    pid_lstart=pid_lstart,
+                    worker_pid=worker.pid,
+                    worker_pgid=worker_pgid,
+                    worker_lstart=worker_lstart,
+                    started_at=started_at,
+                )
+                status = worker.wait()
 
     thread_id = None
     terminal = None
@@ -176,32 +249,70 @@ def publish(job, worktree, prompt, options):
     return result
 
 
-def wait(job, timeout, *, is_pid_alive_fn=is_pid_alive):
-    job = job.resolve()
-    deadline = time.monotonic() + timeout
+def wait(
+    job,
+    timeout,
+    *,
+    is_pid_alive_fn=is_pid_alive,
+    now_fn=time.monotonic,
+    sleep_fn=time.sleep,
+):
+    job = Path(job).resolve()
+    deadline = now_fn() + timeout
     result = job / "result.json"
+    if result.is_file():
+        return json.loads(result.read_text(encoding="utf-8"))
     while True:
+        current = now_fn()
+        if current >= deadline:
+            return {"status": "timeout"}
         if result.is_file():
             return json.loads(result.read_text(encoding="utf-8"))
-        pid = read_publisher_pid(job)
-        if pid is not None and not is_pid_alive_fn(pid):
-            if result.is_file():
-                return json.loads(result.read_text(encoding="utf-8"))
-            return {"status": "job_exited", "pid": pid}
-        remaining = deadline - time.monotonic()
+        remaining = deadline - current
         if remaining <= 0:
             return {"status": "timeout"}
-        time.sleep(min(1, remaining))
+
+        record = read_publisher_record(result)
+        if record is not None:
+            alive = call_liveness_probe(
+                is_pid_alive_fn,
+                record["pid"],
+                expected_lstart=record.get("pid_lstart"),
+                timeout=remaining,
+            )
+            after_probe = now_fn()
+            if after_probe >= deadline:
+                return {"status": "timeout"}
+            if not alive:
+                if result.is_file():
+                    return json.loads(result.read_text(encoding="utf-8"))
+                worker_pid, worker_state = inspect_worker_state(
+                    record,
+                    is_pid_alive_fn=is_pid_alive_fn,
+                    timeout=max(0.05, deadline - after_probe),
+                )
+                return {
+                    "status": "job_exited",
+                    "pid": record["pid"],
+                    "worker_pid": worker_pid,
+                    "worker_state": worker_state,
+                }
+            remaining = deadline - after_probe
+            if remaining <= 0:
+                return {"status": "timeout"}
+
+        sleep_fn(min(1, remaining))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name, help_text in (
-        ("start", "Start a detached Codex job in a new session and publish its PID"),
-        ("run", "Run Codex from a trusted host terminal"),
-    ):
-        sub = actions.add_parser(name, help=help_text)
+    start_parser = actions.add_parser(
+        "start", help="Start a detached Codex job in a new session and publish its PID"
+    )
+    run_parser = actions.add_parser("run", help="Run Codex from a trusted host terminal")
+    run_parser.add_argument("--detached-fd", type=int, default=None, help=argparse.SUPPRESS)
+    for sub in (start_parser, run_parser):
         sub.add_argument("job", type=Path, help="Fresh private job directory, created if missing")
         sub.add_argument("worktree", type=Path)
         sub.add_argument("prompt", type=Path, help="Local prompt file")
@@ -214,8 +325,19 @@ def main():
         if args.action == "start":
             result = start(args.job, args.worktree, args.prompt, args.codex_options)
         elif args.action == "run":
-            detach_session()
-            result = publish(args.job, args.worktree, args.prompt, args.codex_options)
+            already_claimed = False
+            if args.detached_fd is not None:
+                token = _read_confirmation_fd(args.detached_fd)
+                if token != START_GO_TOKEN:
+                    return 1
+                already_claimed = True
+            result = publish(
+                args.job,
+                args.worktree,
+                args.prompt,
+                args.codex_options,
+                already_claimed=already_claimed,
+            )
         else:
             result = wait(args.job, args.timeout)
     except (OSError, ValueError) as error:

@@ -1179,10 +1179,10 @@ class DeliverLoopTest(unittest.TestCase):
         handoff_ok = self.write_handoff("TICKET-PID-OK", result_path=missing, pid=11111)
         handoff_bad = self.write_handoff("TICKET-PID-BAD", result_path=missing, pid=True)
 
-        # Invalid stop.json pid (bool / 0 / string)
-        for bad_pid in (True, 0, -5, "123"):
+        # Invalid stop.json pid (bool / 0 / negative / string / > MAX_PID overflow)
+        for bad_pid in (True, 0, -5, "123", 4294967296):
             with self.subTest(bad_stop_pid=bad_pid):
-                result, calls, _, _ = self.run_with_script(
+                result, calls, _, run_dir = self.run_with_script(
                     [
                         {
                             "exit_code": 0,
@@ -1203,6 +1203,7 @@ class DeliverLoopTest(unittest.TestCase):
                 self.assertEqual(result["exit_code"], 1)
                 self.assertEqual(result["status"], "missing_stop")
                 self.assertEqual(len(calls), 1)
+                self.assertIn("sid-bad", result["resume_command"])
 
         # Mismatched stop.json pid vs handoff.json pending_job.pid
         result, _, _, _ = self.run_with_script(
@@ -1226,26 +1227,175 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 1)
         self.assertIn("does not match", result["reason"])
 
-        # Invalid handoff.json pending_job.pid
-        result2, _, _, _ = self.run_with_script(
+        # Invalid handoff.json pending_job.pid (bool and > MAX_PID overflow)
+        handoff_overflow = self.write_handoff("TICKET-PID-OVF", result_path=missing, pid=4294967296)
+        for bad_handoff in (handoff_bad, handoff_overflow):
+            result2, _, _, _ = self.run_with_script(
+                [
+                    {
+                        "exit_code": 0,
+                        "events": [
+                            {"type": "thread.started", "thread_id": "sid-hb"},
+                            {"type": "turn.completed"},
+                        ],
+                        "stop": {
+                            "outcome": "wait_job",
+                            "handoff": str(bad_handoff),
+                            "result_path": str(missing),
+                            "summary": "Bad handoff pid",
+                        },
+                    }
+                ]
+            )
+            self.assertEqual(result2["exit_code"], 1)
+            self.assertIn("between 1 and", result2["reason"])
+
+        # Explicit pid conflicting with trusted publisher.json for the same result_path
+        conflict_dir = self.root / "conflict-pub"
+        conflict_dir.mkdir()
+        conflict_result = conflict_dir / "result.json"
+        (conflict_dir / "publisher.json").write_text(
+            json.dumps({"pid": 33333, "result_path": str(conflict_result)}) + "\n",
+            encoding="utf-8",
+        )
+        conflict_handoff = self.write_handoff("TICKET-CONFLICT", result_path=conflict_result, pid=44444)
+        result3, _, _, _ = self.run_with_script(
             [
                 {
                     "exit_code": 0,
                     "events": [
-                        {"type": "thread.started", "thread_id": "sid-hb"},
+                        {"type": "thread.started", "thread_id": "sid-conf"},
                         {"type": "turn.completed"},
                     ],
                     "stop": {
                         "outcome": "wait_job",
-                        "handoff": str(handoff_bad),
-                        "result_path": str(missing),
-                        "summary": "Bad handoff pid",
+                        "handoff": str(conflict_handoff),
+                        "result_path": str(conflict_result),
+                        "pid": 44444,
+                        "summary": "Conflicting explicit pid",
                     },
                 }
             ]
         )
-        self.assertEqual(result2["exit_code"], 1)
-        self.assertIn("positive integer", result2["reason"])
+        self.assertEqual(result3["exit_code"], 1)
+        self.assertIn("conflicts with trusted publisher.json", result3["reason"])
+
+    def test_wait_job_ignores_unverified_publisher_json_without_result_path(self):
+        job_dir = self.root / "no-result-path-pub"
+        job_dir.mkdir()
+        missing = job_dir / "result.json"
+        (job_dir / "publisher.json").write_text(
+            json.dumps({"pid": 77777}) + "\n",
+            encoding="utf-8",
+        )
+        handoff = self.write_handoff("TICKET-NORES", result_path=missing)
+        result, calls, clock, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-nores"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(missing),
+                        "summary": "Unverified publisher.json should be ignored",
+                    },
+                }
+            ],
+            job_timeout=10.0,
+            is_pid_alive_fn=lambda _pid: False,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_wait_timeout")
+        self.assertEqual(sum(clock.sleeps), 10.0)
+        self.assertEqual(len(calls), 1)
+
+    def test_wait_job_rejects_late_result_when_probe_crosses_deadline(self):
+        job_dir = self.root / "probe-overshoot"
+        job_dir.mkdir()
+        late_result = job_dir / "result.json"
+        handoff = self.write_handoff("TICKET-LATE", result_path=late_result, pid=55555)
+        clock = FakeClock(start=1000.0)
+        seen_timeouts = []
+
+        def slow_probe(_pid, expected_lstart=None, timeout=None):
+            seen_timeouts.append(timeout)
+            clock.current += 2.0
+            late_result.write_text(json.dumps({"status": "completed"}) + "\n", encoding="utf-8")
+            return False
+
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-late"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(late_result),
+                        "pid": 55555,
+                        "summary": "Probe exceeds 1s timeout",
+                    },
+                }
+            ],
+            job_timeout=1.0,
+            clock=clock,
+            is_pid_alive_fn=slow_probe,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_wait_timeout")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(seen_timeouts, [1.0])
+
+    def test_wait_job_probe_crossing_budget_deadline_returns_budget_exhausted(self):
+        job_dir = self.root / "probe-budget"
+        job_dir.mkdir()
+        late_result = job_dir / "result.json"
+        handoff = self.write_handoff("TICKET-BUD", result_path=late_result, pid=55556)
+        clock = FakeClock(start=1000.0)
+
+        def slow_probe(_pid, expected_lstart=None, timeout=None):
+            clock.current += 20.0
+            late_result.write_text(json.dumps({"status": "completed"}) + "\n", encoding="utf-8")
+            return False
+
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-pb"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {"outcome": "quota_wait", "summary": "Start budget"},
+                },
+                {
+                    "exit_code": 0,
+                    "events": [{"type": "turn.completed"}],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(late_result),
+                        "pid": 55556,
+                        "summary": "Probe crosses budget",
+                    },
+                },
+            ],
+            wait=10.0,
+            max_wait=15.0,
+            job_timeout=60.0,
+            clock=clock,
+            is_pid_alive_fn=slow_probe,
+        )
+        self.assertEqual(result["exit_code"], 3)
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertEqual(len(calls), 2)
 
     def test_initial_prompt_requires_detached_start_and_forbids_nohup(self):
         prompt = LOOP.build_initial_prompt("Deliver TICKET-14", self.root / "stop.json")
@@ -1439,6 +1589,127 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         while time.monotonic() < deadline and LOOP.is_pid_alive(child.pid):
             time.sleep(0.05)
         self.assertFalse(LOOP.is_pid_alive(child.pid))
+
+    def test_simulation_killed_publisher_reports_still_running_worker_in_state(self):
+        bin_dir = self.root / "sim-pub-only-bin"
+        bin_dir.mkdir()
+        fake_codex = bin_dir / "codex"
+        fake_codex.write_text(
+            f"""#!{sys.executable}
+import json, sys, time
+print(json.dumps({{"type": "thread.started", "thread_id": "worker-alive-sid"}}), flush=True)
+time.sleep(60)
+""",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        job_dir = self.root / "sim-pub-only-job"
+        worker_prompt = self.root / "worker-alive.txt"
+        worker_prompt.write_text("alive worker\n", encoding="utf-8")
+        orig_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{orig_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
+
+        started_raw = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                str(CODEX_JOB_SCRIPT),
+                "start",
+                str(job_dir),
+                str(self.repo),
+                str(worker_prompt),
+                "-m",
+                "fixture",
+            ],
+            text=True,
+        )
+        started = json.loads(started_raw)
+        pub_pid = started["pid"]
+        result_path = Path(started["result_path"])
+
+        deadline = time.monotonic() + 5.0
+        worker_pid = None
+        while time.monotonic() < deadline:
+            rec = LOOP.read_publisher_record(result_path)
+            if rec is not None and rec.get("worker_pid") is not None:
+                worker_pid = rec["worker_pid"]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(worker_pid, "worker_pid was not written to publisher.json")
+
+        def cleanup_processes():
+            for pid in (worker_pid, pub_pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(cleanup_processes)
+
+        handoff_path = self.write_handoff("SIM-PUB-ONLY", result_path=result_path, pid=pub_pid)
+        run_dir = self.next_run_dir()
+        stop_path = run_dir / "stop.json"
+
+        def kill_publisher_only():
+            time.sleep(0.2)
+            try:
+                os.kill(pub_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        killer = threading.Thread(target=kill_publisher_only, daemon=True)
+
+        def coordinator_runner(command, cwd, prompt_text, events_path, stderr_path):
+            events_path.write_text(
+                json.dumps({"type": "thread.started", "thread_id": "sid-pub-only"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+                encoding="utf-8",
+            )
+            stderr_path.write_text("", encoding="utf-8")
+            stop_path.write_text(
+                json.dumps(
+                    {
+                        "outcome": "wait_job",
+                        "provider": "codex",
+                        "handoff": str(handoff_path),
+                        "result_path": str(result_path),
+                        "pid": pub_pid,
+                        "summary": "Waiting on job whose publisher will be killed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            killer.start()
+            return 0
+
+        started_at = time.monotonic()
+        result = LOOP.run_loop(
+            repo=self.repo,
+            prompt_text="Deliver SIM-PUB-ONLY",
+            run_dir=run_dir,
+            wait_seconds=60.0,
+            max_wait_seconds=600.0,
+            job_wait_timeout=3600.0,
+            runner=coordinator_runner,
+            job_poll_step=0.1,
+            log_fn=lambda _msg: None,
+        )
+        elapsed = time.monotonic() - started_at
+        killer.join(timeout=5)
+
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_exited")
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("publisher", result["reason"])
+        self.assertIn(f"worker (pid={worker_pid}) is still running", result["reason"])
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["last_job_pid"], pub_pid)
+        self.assertEqual(state["last_worker_pid"], worker_pid)
+        self.assertEqual(state["last_worker_state"], "running")
 
 
 if __name__ == "__main__":
