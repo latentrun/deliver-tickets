@@ -438,6 +438,173 @@ class CodexJobTest(unittest.TestCase):
             JOB.is_pid_alive(os.getpid(), expected_lstart="Mon Jan  1 00:00:00 1990")
         )
 
+    def test_simulation_worker_identity_write_failure_terminates_and_reaps_worker(self):
+        bin_dir = self.job / "bin-worker-meta-fail"
+        bin_dir.mkdir()
+        pid_file = self.job / "spawned-worker.pid"
+        fake = bin_dir / "codex"
+        fake.write_text(
+            f"""#!{sys.executable}
+import os, time
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(60)
+""",
+            encoding="utf-8",
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        job_dir = self.job / "worker-meta-fail"
+        orig_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{orig_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
+
+        orig_write = JOB.write_publisher_record
+        call_count = [0]
+
+        def fail_on_worker_record(*args, **kwargs):
+            call_count[0] += 1
+            if kwargs.get("worker_pid") is not None:
+                raise OSError("simulated disk error writing worker_pid")
+            return orig_write(*args, **kwargs)
+
+        with patch.object(JOB, "write_publisher_record", side_effect=fail_on_worker_record):
+            with self.assertRaises(OSError):
+                JOB.publish(job_dir, self.job, self.prompt, ["-m", "fixture"])
+
+        self.assertGreaterEqual(call_count[0], 2)
+        if pid_file.is_file():
+            worker_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(
+                wait_until(lambda: not JOB.is_pid_alive(worker_pid), timeout=5.0),
+                f"worker {worker_pid} leaked after worker metadata write failure",
+            )
+
+    def test_simulation_pipe_failure_and_killed_unconfirmed_start_allow_retry(self):
+        bin_dir = self.job / "bin-pipe-retry"
+        bin_dir.mkdir()
+        marker = self.job / "pipe-retry-worker.log"
+        write_fake_codex(bin_dir, delay=0.2, session_id="sim-pipe-retry-sid", marker_file=marker)
+        job_dir = self.job / "pipe-fail-job"
+        orig_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{orig_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", orig_path)
+
+        # Case 1: os.pipe() failure cleans up .claim immediately.
+        with patch.object(JOB.os, "pipe", side_effect=OSError("EMFILE")):
+            with self.assertRaises(OSError):
+                JOB.start(job_dir, self.job, self.prompt, ["-m", "fixture"])
+        self.assertFalse((job_dir / ".claim").exists())
+
+        # Case 2: Simulate starter killed before confirmation (abandoned state="starting" claim
+        # with dead starter_pid and dead publisher, no events.jsonl/result.json).
+        dead_child = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_child.wait(timeout=5)
+        job_dir.mkdir(mode=0o700, exist_ok=True)
+        (job_dir / ".claim").write_text(
+            json.dumps({"state": "starting", "starter_pid": dead_child.pid, "claimed_at": time.time()}) + "\n",
+            encoding="utf-8",
+        )
+        JOB.write_publisher_record(job_dir, pid=dead_child.pid)
+
+        out = subprocess.check_output(
+            [sys.executable, "-B", str(SCRIPT), "start", str(job_dir), str(self.job), str(self.prompt), "-m", "fixture"],
+            text=True,
+        )
+        started = json.loads(out)
+        self.assertEqual(started["status"], "started")
+        waited = JOB.wait(job_dir, 10)
+        self.assertEqual(waited["status"], "completed")
+        self.assertEqual(waited["session_id"], "sim-pipe-retry-sid")
+        self.assertEqual(len(marker.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_simulation_start_fails_when_child_cannot_open_log_files(self):
+        bin_dir = self.job / "bin-init-fail"
+        bin_dir.mkdir()
+        marker = self.job / "init-fail-worker.log"
+        write_fake_codex(bin_dir, delay=0.2, session_id="should-not-run", marker_file=marker)
+        job_dir = self.job / "init-fail-job"
+        job_dir.mkdir(mode=0o700)
+        # Pre-create stderr.log as a directory so child opening stderr.log ("xb") fails!
+        (job_dir / "stderr.log").mkdir()
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "start", str(job_dir), str(self.job), str(self.prompt), "-m", "fixture"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertFalse((job_dir / ".claim").exists())
+        self.assertFalse((job_dir / "publisher.json").exists())
+
+    def test_simulation_foreground_sigint_cleans_up_worker_ignoring_sigint(self):
+        bin_dir = self.job / "bin-sigint"
+        bin_dir.mkdir()
+        fake = bin_dir / "codex"
+        fake.write_text(
+            f"""#!{sys.executable}
+import json, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+print(json.dumps({{"type": "thread.started", "thread_id": "sigint-ign"}}), flush=True)
+time.sleep(60)
+""",
+            encoding="utf-8",
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        job_dir = self.job / "fg-sigint"
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+        pub = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "run", str(job_dir), str(self.job), str(self.prompt), "-m", "fixture"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: pub.poll() is None and pub.kill())
+
+        def has_worker():
+            rec = JOB.read_publisher_record(job_dir / "result.json")
+            return rec is not None and rec.get("worker_pid") is not None
+
+        self.assertTrue(wait_until(has_worker, timeout=5.0))
+        rec = JOB.read_publisher_record(job_dir / "result.json")
+        worker_pid = rec["worker_pid"]
+        self.addCleanup(lambda: JOB.is_pid_alive(worker_pid) and os.kill(worker_pid, signal.SIGKILL))
+
+        # Send SIGINT to publisher; worker ignores SIGINT, so publisher must SIGKILL + reap it.
+        pub.send_signal(signal.SIGINT)
+        pub.wait(timeout=5)
+        self.assertTrue(
+            wait_until(lambda: not JOB.is_pid_alive(worker_pid), timeout=5.0),
+            f"worker {worker_pid} ignoring SIGINT survived foreground Ctrl-C",
+        )
+
+    def test_simulation_process_identity_is_invariant_across_timezone_changes(self):
+        orig_tz = os.environ.get("TZ")
+        self.addCleanup(
+            lambda: os.environ.__setitem__("TZ", orig_tz) if orig_tz is not None else os.environ.pop("TZ", None)
+        )
+        os.environ["TZ"] = "UTC"
+        token_utc = JOB.process_start_token(os.getpid())
+        self.assertIsNotNone(token_utc)
+        os.environ["TZ"] = "Asia/Shanghai"
+        self.assertTrue(JOB.is_pid_alive(os.getpid(), expected_lstart=token_utc))
+
+    def test_corrupt_utf8_and_nul_result_path_in_publisher_json_return_none(self):
+        job = self.job / "corrupt-pub"
+        job.mkdir(mode=0o700)
+        (job / "publisher.json").write_bytes(b"\xff\xfe\xfd")
+        self.assertIsNone(JOB.read_publisher_record(job / "result.json"))
+
+        (job / "publisher.json").write_text(
+            json.dumps({"pid": 12345, "result_path": f"{job}/result.json\x00evil"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(JOB.read_publisher_record(job / "result.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

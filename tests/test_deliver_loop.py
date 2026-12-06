@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "deliver-loop.py"
@@ -1396,6 +1397,182 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 3)
         self.assertEqual(result["status"], "budget_exhausted")
         self.assertEqual(len(calls), 2)
+
+    def test_wait_job_rejects_result_when_is_file_crosses_deadline(self):
+        job_dir = self.root / "stat-overshoot"
+        job_dir.mkdir()
+        late_result = job_dir / "result.json"
+        late_result.write_text(json.dumps({"status": "completed"}) + "\n", encoding="utf-8")
+        handoff = self.write_handoff("TICKET-STAT-LATE", result_path=late_result)
+        clock = FakeClock(start=1000.0)
+        orig_is_file = Path.is_file
+
+        def slow_is_file(path_self):
+            res = orig_is_file(path_self)
+            if path_self == late_result:
+                clock.current += 2.0
+            return res
+
+        with unittest.mock.patch.object(Path, "is_file", slow_is_file):
+            result, calls, _, _ = self.run_with_script(
+                [
+                    {
+                        "exit_code": 0,
+                        "events": [
+                            {"type": "thread.started", "thread_id": "sid-stat-late"},
+                            {"type": "turn.completed"},
+                        ],
+                        "stop": {
+                            "outcome": "wait_job",
+                            "handoff": str(handoff),
+                            "result_path": str(late_result),
+                            "summary": "File check crosses 1s timeout",
+                        },
+                    }
+                ],
+                job_timeout=1.0,
+                clock=clock,
+            )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_wait_timeout")
+        self.assertEqual(len(calls), 1)
+
+    def test_wait_job_worker_probe_shares_remaining_wait_budget(self):
+        job_dir = self.root / "shared-budget"
+        job_dir.mkdir()
+        missing = job_dir / "result.json"
+        (job_dir / "publisher.json").write_text(
+            json.dumps({"pid": 11111, "worker_pid": 22222, "result_path": str(missing)}) + "\n",
+            encoding="utf-8",
+        )
+        handoff = self.write_handoff("TICKET-SHARED-BUDGET", result_path=missing, pid=11111)
+        clock = FakeClock(start=1000.0)
+        probe_calls = []
+
+        def probe(pid, expected_lstart=None, timeout=None):
+            probe_calls.append((pid, timeout))
+            if pid == 11111:
+                clock.current += 0.6
+                return False
+            return True
+
+        result, _, _, run_dir = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-sb"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(missing),
+                        "pid": 11111,
+                        "summary": "Worker probe must use remaining budget",
+                    },
+                }
+            ],
+            job_timeout=1.0,
+            clock=clock,
+            is_pid_alive_fn=probe,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "job_exited")
+        self.assertEqual(len(probe_calls), 2)
+        self.assertAlmostEqual(probe_calls[0][1], 1.0, places=3)
+        self.assertAlmostEqual(probe_calls[1][1], 0.4, places=3)
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["last_worker_state"], "running")
+
+    def test_wait_job_corrupt_publisher_falls_back_and_mid_poll_conflict_fails(self):
+        # Corrupt UTF-8 and NUL result_path fall back to result-file polling cleanly.
+        for name, raw in (
+            ("utf8", b"\xff\xfe\xfd"),
+            ("nul", json.dumps({"pid": 11111, "result_path": "/tmp/a\x00b"}).encode("utf-8")),
+        ):
+            with self.subTest(corrupt=name):
+                job_dir = self.root / f"corrupt-{name}"
+                job_dir.mkdir()
+                result_file = job_dir / "result.json"
+                (job_dir / "publisher.json").write_bytes(raw)
+                handoff = self.write_handoff(f"TICKET-CORRUPT-{name}", result_path=result_file)
+                clock = FakeClock(start=1000.0)
+                orig_sleep = clock.sleep
+
+                def publish_on_sleep(seconds, target=result_file):
+                    orig_sleep(seconds)
+                    target.write_text(json.dumps({"status": "completed"}) + "\n", encoding="utf-8")
+
+                clock.sleep = publish_on_sleep
+                result, calls, _, _ = self.run_with_script(
+                    [
+                        {
+                            "exit_code": 0,
+                            "events": [
+                                {"type": "thread.started", "thread_id": f"sid-c-{name}"},
+                                {"type": "turn.completed"},
+                            ],
+                            "stop": {
+                                "outcome": "wait_job",
+                                "handoff": str(handoff),
+                                "result_path": str(result_file),
+                                "summary": "Fallback to polling",
+                            },
+                        },
+                        {
+                            "exit_code": 0,
+                            "events": [{"type": "turn.completed"}],
+                            "stop": {"outcome": "done", "summary": "Done after fallback"},
+                        },
+                    ],
+                    clock=clock,
+                    is_pid_alive_fn=lambda _pid: False,
+                )
+                self.assertEqual(result["exit_code"], 0)
+                self.assertEqual(len(calls), 2)
+
+        # Mid-poll publisher.json appearing with a different PID than explicit wait_job pid
+        # must fail with a protocol conflict instead of reporting that conflicting worker.
+        conflict_dir = self.root / "mid-poll-conflict"
+        conflict_dir.mkdir()
+        conflict_result = conflict_dir / "result.json"
+        handoff = self.write_handoff("TICKET-MID-CONFLICT", result_path=conflict_result, pid=11111)
+        clock = FakeClock(start=1000.0)
+        orig_sleep = clock.sleep
+
+        def inject_conflicting_publisher(seconds):
+            orig_sleep(seconds)
+            (conflict_dir / "publisher.json").write_text(
+                json.dumps({"pid": 99999, "worker_pid": 88888, "result_path": str(conflict_result)}) + "\n",
+                encoding="utf-8",
+            )
+
+        clock.sleep = inject_conflicting_publisher
+        result, calls, _, _ = self.run_with_script(
+            [
+                {
+                    "exit_code": 0,
+                    "events": [
+                        {"type": "thread.started", "thread_id": "sid-mid-conf"},
+                        {"type": "turn.completed"},
+                    ],
+                    "stop": {
+                        "outcome": "wait_job",
+                        "handoff": str(handoff),
+                        "result_path": str(conflict_result),
+                        "pid": 11111,
+                        "summary": "Waiting with explicit pid",
+                    },
+                }
+            ],
+            clock=clock,
+            is_pid_alive_fn=lambda _pid: True,
+        )
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("conflicts with trusted publisher.json pid 99999", result["reason"])
+        self.assertEqual(len(calls), 1)
 
     def test_initial_prompt_requires_detached_start_and_forbids_nohup(self):
         prompt = LOOP.build_initial_prompt("Deliver TICKET-14", self.root / "stop.json")

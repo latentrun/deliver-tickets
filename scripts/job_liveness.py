@@ -23,6 +23,7 @@ def parse_pid(value, label):
 def _ps_env():
     env = dict(os.environ)
     env["LC_ALL"] = "C"
+    env["TZ"] = "UTC"
     return env
 
 
@@ -138,7 +139,7 @@ def read_publisher_record(result_path):
         return None
     try:
         data = json.loads(publisher_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -146,12 +147,12 @@ def read_publisher_record(result_path):
     if pid_err is not None or pid is None:
         return None
     recorded = data.get("result_path")
-    if not isinstance(recorded, str) or not recorded.strip():
+    if not isinstance(recorded, str) or not recorded.strip() or "\x00" in recorded:
         return None
     try:
         if Path(recorded).resolve() != result_resolved:
             return None
-    except OSError:
+    except (OSError, ValueError):
         return None
 
     record = {

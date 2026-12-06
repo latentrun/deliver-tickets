@@ -516,6 +516,15 @@ def sleep_within_budget(seconds, *, budget_deadline, now_fn, sleep_fn, poll_step
     return True
 
 
+def _check_wait_deadlines(now_fn, *, job_deadline, budget_deadline):
+    now = now_fn()
+    if budget_deadline is not None and now >= budget_deadline:
+        return "budget_exhausted", now
+    if now >= job_deadline:
+        return "timeout", now
+    return None, now
+
+
 def wait_for_result_file(
     result_path,
     timeout,
@@ -527,15 +536,21 @@ def wait_for_result_file(
     job_pid=None,
     job_pid_lstart=None,
     is_pid_alive_fn=is_pid_alive,
+    diag_out=None,
 ):
     job_deadline = now_fn() + timeout
     while True:
-        current = now_fn()
-        if budget_deadline is not None and current >= budget_deadline:
-            return "budget_exhausted"
-        if current >= job_deadline:
-            return "timeout"
+        expired, current = _check_wait_deadlines(
+            now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
+        )
+        if expired is not None:
+            return expired
         if result_path.is_file():
+            expired_after_stat, _ = _check_wait_deadlines(
+                now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
+            )
+            if expired_after_stat is not None:
+                return expired_after_stat
             return "ready"
         wait_end = (
             min(job_deadline, budget_deadline)
@@ -549,18 +564,21 @@ def wait_for_result_file(
             return "timeout"
 
         record = read_publisher_record(result_path)
+        if job_pid is not None and record is not None and record["pid"] != job_pid:
+            if diag_out is not None:
+                diag_out["conflict_pid"] = record["pid"]
+            return "pid_conflict"
+
         pid = job_pid
         expected_lstart = job_pid_lstart
-        if pid is None and record is not None:
-            pid = record["pid"]
-            expected_lstart = record.get("pid_lstart")
-        elif (
-            pid is not None
-            and expected_lstart is None
-            and record is not None
-            and record["pid"] == pid
-        ):
-            expected_lstart = record.get("pid_lstart")
+        matching_record = None
+        if record is not None:
+            matching_record = record
+            if pid is None:
+                pid = record["pid"]
+                expected_lstart = record.get("pid_lstart")
+            elif expected_lstart is None:
+                expected_lstart = record.get("pid_lstart")
 
         if pid is not None:
             alive = call_liveness_probe(
@@ -569,14 +587,39 @@ def wait_for_result_file(
                 expected_lstart=expected_lstart,
                 timeout=remaining,
             )
-            after_probe = now_fn()
-            if budget_deadline is not None and after_probe >= budget_deadline:
-                return "budget_exhausted"
-            if after_probe >= job_deadline:
-                return "timeout"
+            expired_after_probe, after_probe = _check_wait_deadlines(
+                now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
+            )
+            if expired_after_probe is not None:
+                return expired_after_probe
             if not alive:
                 if result_path.is_file():
+                    expired_after_recheck, _ = _check_wait_deadlines(
+                        now_fn, job_deadline=job_deadline, budget_deadline=budget_deadline
+                    )
+                    if expired_after_recheck is not None:
+                        return expired_after_recheck
                     return "ready"
+                latest_record = read_publisher_record(result_path)
+                if job_pid is not None and latest_record is not None and latest_record["pid"] != job_pid:
+                    if diag_out is not None:
+                        diag_out["conflict_pid"] = latest_record["pid"]
+                    return "pid_conflict"
+                worker_record = latest_record if latest_record is not None else matching_record
+                worker_remaining = wait_end - after_probe
+                if worker_remaining <= 0:
+                    if budget_deadline is not None and after_probe >= budget_deadline:
+                        return "budget_exhausted"
+                    return "timeout"
+                worker_pid, worker_state = inspect_worker_state(
+                    worker_record,
+                    is_pid_alive_fn=is_pid_alive_fn,
+                    timeout=worker_remaining,
+                )
+                if diag_out is not None:
+                    diag_out["pid"] = pid
+                    diag_out["worker_pid"] = worker_pid
+                    diag_out["worker_state"] = worker_state
                 return "job_exited"
             remaining = wait_end - after_probe
             if remaining <= 0:
@@ -906,6 +949,7 @@ def run_loop(
                 persist("waiting_job", reason=stop["summary"])
                 pid_note = f" (pid={effective_pid})" if effective_pid is not None else ""
                 log(f"waiting locally for job result: {target_file}{pid_note}")
+                wait_diag = {}
                 wait_status = wait_for_result_file(
                     target_file,
                     job_wait_timeout,
@@ -916,21 +960,21 @@ def run_loop(
                     job_pid=explicit_pid,
                     job_pid_lstart=initial_lstart,
                     is_pid_alive_fn=is_pid_alive_fn,
+                    diag_out=wait_diag,
                 )
                 if wait_status == "budget_exhausted":
                     return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                if wait_status == "pid_conflict":
+                    return finish(
+                        1,
+                        "failed",
+                        f"wait_job pid {explicit_pid} conflicts with trusted publisher.json pid "
+                        f"{wait_diag.get('conflict_pid')} for {target_file}",
+                    )
                 if wait_status == "job_exited":
-                    latest_record = read_publisher_record(target_file)
-                    dead_pid = (
-                        explicit_pid
-                        if explicit_pid is not None
-                        else (latest_record["pid"] if latest_record is not None else None)
-                    )
-                    worker_pid, worker_state = inspect_worker_state(
-                        latest_record,
-                        is_pid_alive_fn=is_pid_alive_fn,
-                        timeout=2.0,
-                    )
+                    dead_pid = wait_diag.get("pid", effective_pid)
+                    worker_pid = wait_diag.get("worker_pid")
+                    worker_state = wait_diag.get("worker_state", "unknown")
                     last_job_pid = dead_pid
                     last_worker_pid = worker_pid
                     last_worker_state = worker_state
