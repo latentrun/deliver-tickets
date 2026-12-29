@@ -2,7 +2,7 @@
 """Supervise an overnight Codex coordinator run across 5-hour quota windows."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -217,7 +217,7 @@ def build_initial_prompt(base_prompt, stop_path):
         '   "summary": "one short sentence"}\n'
         "- Use 'done' only when all authorized tickets are complete and verified.\n"
         "- Use 'human_decision' for 2-round unresolved blockers, spec changes, or missing authorization.\n"
-        "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json.\n"
+        "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json. Include the exact provider 'Try again at ...' time in summary when available.\n"
         "- Use 'wait_job' ONLY when a detached job with a result publisher is still running AND its "
         "exclusive result_path is recorded under handoff.json's pending_job "
         '({"status": "running", "result_path": "...", "pid": 12345}).\n'
@@ -498,6 +498,49 @@ def write_json_atomic(path, payload):
     tmp.rename(path)
 
 
+RESET_HINT = re.compile(
+    r"try again at\s+(?:([a-z]{3})\s+(\d{1,2})(?:st|nd|rd|th)?,\s+(\d{4})\s+)?"
+    r"(0?[1-9]|1[0-2]):([0-5]\d)\s*([ap]m)\b", re.IGNORECASE,
+)
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+
+
+def quota_delay(message, now, fallback):
+    """Parse local Codex reset hints with a minute of grace."""
+    match = RESET_HINT.search(message)
+    if not match:
+        return fallback
+    month, day, year, hour, minute, period = match.groups()
+    try:
+        local = datetime.fromtimestamp(now)
+        reset = local.replace(hour=int(hour) % 12 + (12 if period.lower() == "pm" else 0),
+                              minute=int(minute), second=0, microsecond=0)
+        if month:
+            reset = reset.replace(year=int(year), month=MONTHS.index(month.lower()) + 1, day=int(day))
+        elif reset <= local:
+            reset += timedelta(days=1)
+            if reset - local > timedelta(hours=12):
+                return fallback
+        delay = reset.timestamp() - now
+    except (ValueError, OverflowError, OSError):
+        return fallback
+    return delay + 60 if delay > 0 else fallback
+
+
+def completed_job(path):
+    """Require the successful terminal record emitted by codex-job.py."""
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(result, dict)
+        and result.get("status") == "completed"
+        and result.get("terminal_event") == "turn.completed"
+        and result.get("process_exit_code") == 0
+    )
+
+
 def sleep_within_budget(seconds, *, budget_deadline, now_fn, sleep_fn, poll_step):
     now = now_fn()
     if budget_deadline is not None and now + seconds >= budget_deadline:
@@ -667,6 +710,7 @@ def run_loop(
     wait_seconds,
     max_wait_seconds,
     job_wait_timeout,
+    max_run_seconds=86400.0,
     prompt_file=None,
     prompt_text=None,
     codex_bin="codex",
@@ -730,7 +774,11 @@ def run_loop(
     session_id = None
     attempt = 0
     first_quota_at = None
-    budget_deadline = None
+    run_deadline = now_fn() + max_run_seconds
+    budget_deadline = run_deadline
+    quota_windows = 0
+    completed_paths = set()
+    retry_at = None
     consecutive_transient = 0
     pending_result_path = None
     next_prompt = initial_prompt
@@ -758,6 +806,9 @@ def run_loop(
                 "resume_command": build_resume_command(repo, session_id, model_flags),
                 "attempt": attempt,
                 "first_quota_at": first_quota_at,
+                "run_deadline": run_deadline,
+                "quota_windows": quota_windows,
+                "retry_at": retry_at,
                 "budget_deadline": budget_deadline,
                 "consecutive_transient": consecutive_transient,
                 "last_outcome": last_outcome,
@@ -809,6 +860,30 @@ def run_loop(
             "state_file": str(state_path),
         }
 
+    def exhausted():
+        reason = ("已达到或下一次重试将超过总运行时限。" if budget_deadline == run_deadline
+                  else "已达到或下一次重试将超过连续限额等待时限。")
+        return finish(3, "budget_exhausted", reason)
+
+    def wait_for_quota(message, provider):
+        nonlocal first_quota_at, budget_deadline, quota_windows, retry_at, consecutive_transient
+        consecutive_transient = 0
+        now = now_fn()
+        if first_quota_at is None:
+            first_quota_at = now
+            quota_windows += 1
+            budget_deadline = min(run_deadline, now + max_wait_seconds)
+        delay = quota_delay(message, now, wait_seconds)
+        retry_at = now + delay
+        persist("waiting_quota", reason=message[:240])
+        log(f"{provider} quota window {quota_windows}; requested delay {delay:.0f}s")
+        if not sleep_within_budget(
+            delay, budget_deadline=budget_deadline, now_fn=now_fn, sleep_fn=sleep_fn, poll_step=poll_step,
+        ):
+            return False
+        retry_at = None
+        return True
+
     def check_resume_deadline():
         if budget_deadline is not None and now_fn() >= budget_deadline:
             raise _ResumeDeadlineReached
@@ -816,7 +891,7 @@ def run_loop(
     try:
       while True:
         if budget_deadline is not None and now_fn() >= budget_deadline:
-            return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+            return exhausted()
 
         if stop_path.exists():
             stop_path.unlink()
@@ -873,7 +948,7 @@ def run_loop(
                 proc_rc = runner(*runner_args)
         except _ResumeDeadlineReached:
             attempt, last_events_path, last_stderr_path, last_summary_path, last_stop_archive = previous_attempt
-            return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+            return exhausted()
         parsed = parse_events(events_path)
 
         stop, stop_err = read_stop_signal(stop_path)
@@ -971,7 +1046,7 @@ def run_loop(
                     diag_out=wait_diag,
                 )
                 if wait_status == "budget_exhausted":
-                    return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                    return exhausted()
                 if wait_status == "pid_conflict":
                     recorded_pid = wait_diag["conflict_pid"]
                     if recorded_pid == explicit_pid:
@@ -1017,25 +1092,21 @@ def run_loop(
                         "job_wait_timeout",
                         f"Timed out waiting for background job result: {target_file}",
                     )
+                # A dispatch, failed job or replayed result is not progress.
+                job_key = target_file.resolve()
+                if job_key not in completed_paths and completed_job(target_file):
+                    if now_fn() >= budget_deadline:
+                        return exhausted()
+                    completed_paths.add(job_key)
+                    first_quota_at = None
+                    budget_deadline = run_deadline
                 pending_result_path = target_file
                 next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
 
             if stop["outcome"] == "quota_wait":
-                consecutive_transient = 0
-                if budget_deadline is None:
-                    first_quota_at = now_fn()
-                    budget_deadline = first_quota_at + max_wait_seconds
-                persist("waiting_quota", reason=stop["summary"])
-                log(f"quota_wait reported ({stop.get('provider') or 'worker'}); sleeping {wait_seconds:.0f}s")
-                if not sleep_within_budget(
-                    wait_seconds,
-                    budget_deadline=budget_deadline,
-                    now_fn=now_fn,
-                    sleep_fn=sleep_fn,
-                    poll_step=poll_step,
-                ):
-                    return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                if not wait_for_quota(stop["summary"], stop.get("provider") or "worker"):
+                    return exhausted()
                 next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
 
@@ -1057,20 +1128,8 @@ def run_loop(
         category = classify_failure(diag_text)
 
         if category == "quota":
-            consecutive_transient = 0
-            if budget_deadline is None:
-                first_quota_at = now_fn()
-                budget_deadline = first_quota_at + max_wait_seconds
-            persist("waiting_quota", reason=diag_text[:240])
-            log(f"coordinator hit quota; sleeping {wait_seconds:.0f}s before resume")
-            if not sleep_within_budget(
-                wait_seconds,
-                budget_deadline=budget_deadline,
-                now_fn=now_fn,
-                sleep_fn=sleep_fn,
-                poll_step=poll_step,
-            ):
-                return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+            if not wait_for_quota(diag_text, "coordinator"):
+                return exhausted()
             next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
             continue
 
@@ -1093,7 +1152,7 @@ def run_loop(
                 sleep_fn=sleep_fn,
                 poll_step=poll_step,
             ):
-                return finish(3, "budget_exhausted", "限额等待预算已耗尽，停止续跑。")
+                return exhausted()
             next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
             continue
 
@@ -1128,8 +1187,9 @@ def main(argv=None):
     parser.add_argument(
         "--max-wait",
         default="6h",
-        help="Wall-clock window from first quota hit during which auto-resume is allowed (default: 6h)",
+        help="Continuous quota window until verified job progress (default: 6h)",
     )
+    parser.add_argument("--max-run", default="24h", help="Overall auto-resume window (default: 24h)")
     parser.add_argument("--job-wait-timeout", default="2h", help="Max local wait for wait_job (default: 2h)")
     parser.add_argument("--codex-bin", default="codex", help="Codex executable path")
     parser.add_argument("codex_flags", nargs=argparse.REMAINDER, help="Flags after '--' for Codex")
@@ -1152,6 +1212,7 @@ def main(argv=None):
             run_dir=run_dir,
             wait_seconds=wait_seconds,
             max_wait_seconds=max_wait_seconds,
+            max_run_seconds=parse_duration(args.max_run),
             job_wait_timeout=job_wait_timeout,
             codex_bin=args.codex_bin,
             raw_codex_flags=args.codex_flags,

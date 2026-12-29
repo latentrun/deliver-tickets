@@ -12,7 +12,7 @@ Start delivery only after the user explicitly invokes this skill. The tool they 
 
 Load [CLI operation](references/cli-operation.md) for role defaults, local configuration, and launch instructions. Reuse approved model choices. Ask when no choice has been approved or the model or effort is unavailable. Allow user-requested one-run overrides. Compare acceptance and usage before proposing a permanent upgrade.
 
-Assign one implementer per ticket. Honor an explicit assignment. Suggest AGY for presentation work that preserves business behavior. Use Codex by default for data, authorization, calculation, persistence, concurrency, and mixed or unclear tickets. The other model family independently reviews the implementation in a separate session from both the implementer and the coordinator.
+Assign one implementer per ticket. Honor an explicit assignment. Default to the same workflow for all tickets, including UI and business logic. Codex implements, tests, and runs its internal subagent review. AGY then independently reviews the candidate before coordinator acceptance. Use AGY for implementation only on explicit request. The other model family independently reviews the implementation in a separate session from both the implementer and the coordinator.
 
 ## Deliver one ticket
 

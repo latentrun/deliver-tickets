@@ -78,6 +78,7 @@ class DeliverLoopTest(unittest.TestCase):
         run_dir=None,
         wait=1200.0,
         max_wait=21600.0,
+        max_run=86400.0,
         job_timeout=7200.0,
         clock=None,
         flags=(),
@@ -123,6 +124,7 @@ class DeliverLoopTest(unittest.TestCase):
             run_dir=run_dir,
             wait_seconds=wait,
             max_wait_seconds=max_wait,
+            max_run_seconds=max_run,
             job_wait_timeout=job_timeout,
             raw_codex_flags=flags,
             runner=runner,
@@ -646,6 +648,98 @@ class DeliverLoopTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn(str(job_result), calls[1]["prompt"])
         self.assertIn(str(job_result), calls[2]["prompt"])
+
+    def quota_steps(self, summary="quota"):
+        events = [{"type": "thread.started", "thread_id": "sid"}, {"type": "turn.completed"}]
+        return (
+            {"events": events, "stop": {"outcome": "quota_wait", "summary": summary}},
+            {"events": events, "stop": {"outcome": "done", "summary": "done"}},
+        )
+
+    def test_quota_reset_times(self):
+        for hint, expected in [
+            ("8:18 PM", 3 * 3600 + 35 * 60),
+            ("Dec 29th, 2026 1:25 AM", 8 * 3600 + 42 * 60),
+            ("Feb 30th, 2027 1:25 AM", 1200),
+            ("Dec 27th, 2026 1:25 AM", 1200),
+            ("invalid", 1200),
+        ]:
+            with self.subTest(hint=hint):
+                start = LOOP.datetime(2026, 12, 28, 16, 44).timestamp()
+                quota, done = self.quota_steps("Try again at " + hint + ".")
+                result, calls, _, _ = self.run_with_script(
+                    [quota, done], clock=FakeClock(start), max_wait=36000,
+                )
+                self.assertEqual(result["status"], "done")
+                self.assertEqual(calls[1]["started_at"] - start, expected)
+
+    def test_completed_job_allows_second_quota_window_but_not_past_run_limit(self):
+        path = self.root / "result.json"
+        handoff = self.write_handoff("ticket", result_path=path)
+        quota, done = self.quota_steps()
+        job = {"events": done["events"], "stop": {
+            "outcome": "wait_job", "summary": "job", "handoff": str(handoff),
+            "result_path": str(path),
+        }}
+        path.write_text(json.dumps({"status": "completed", "process_exit_code": 0,
+                                    "terminal_event": "turn.completed", "session_id": "worker"}))
+        for cap, expected in [(40, "done"), (20, "budget_exhausted")]:
+            result, calls, _, folder = self.run_with_script(
+                [quota, job, quota, done], wait=10, max_wait=15, max_run=cap,
+            )
+            self.assertEqual(result["status"], expected)
+            self.assertTrue(all(c["started_at"] < 1000 + cap for c in calls))
+            state = json.loads((folder / "state.json").read_text())
+            self.assertEqual(state["quota_windows"], 2)
+        result, calls, _, _ = self.run_with_script(
+            [quota, job, quota, job, quota], wait=10, max_wait=15,
+        )
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertEqual(len(calls), 5)
+
+    def test_december_overnight_recovery_after_worker_progress(self):
+        start = LOOP.datetime(2026, 12, 28, 16, 44, 37).timestamp()
+        first, done = self.quota_steps("Try again at 8:18 PM.")
+        second, _ = self.quota_steps("Try again at Dec 29th, 2026 1:25 AM.")
+        path = self.root / "job.json"
+        handoff = self.write_handoff("ticket02", result_path=path)
+
+        def publish(clock):
+            path.write_text(json.dumps({"status": "completed", "process_exit_code": 0,
+                                        "terminal_event": "turn.completed"}))
+
+        def next_quota(clock):
+            clock.current = LOOP.datetime(2026, 12, 28, 22, 29, 45).timestamp()
+
+        job = {"events": done["events"], "hook": publish, "stop": {
+            "outcome": "wait_job", "summary": "job", "handoff": str(handoff),
+            "result_path": str(path),
+        }}
+        second["hook"] = next_quota
+        result, calls, _, _ = self.run_with_script(
+            [first, job, second, done], clock=FakeClock(start),
+        )
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(calls[1]["started_at"], LOOP.datetime(2026, 12, 28, 20, 19).timestamp())
+        self.assertEqual(calls[3]["started_at"], LOOP.datetime(2026, 12, 29, 1, 26).timestamp())
+
+    def test_total_limit_applies_before_first_quota(self):
+        quota, done = self.quota_steps()
+        quota["hook"] = lambda clock: clock.sleep(12)
+        result, calls, _, _ = self.run_with_script([quota, done], wait=10, max_run=20)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertIn("总运行", result["reason"])
+
+    def test_coordinator_reset_hint_crosses_midnight(self):
+        start = LOOP.datetime(2026, 12, 28, 23, 45).timestamp()
+        _, done = self.quota_steps()
+        failure = {"exit_code": 1, "events": [done["events"][0], {
+            "type": "turn.failed", "error": {"message": "You’ve hit your usage limit. Try again at 1:25 AM."},
+        }]}
+        result, calls, _, _ = self.run_with_script([failure, done], clock=FakeClock(start))
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(calls[1]["started_at"] - start, 101 * 60)
 
     def test_wait_job_preserves_quota_budget_and_never_launches_after_deadline(self):
         # Reproduce exact P1 sequence: quota_wait -> wait_job -> quota_wait.

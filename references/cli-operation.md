@@ -1,16 +1,18 @@
 # CLI operation
 
-Use the native CLIs. Check locally available flags and model IDs when a version changes or configuration fails. These defaults were validated with Codex CLI 0.173.0 and AGY 1.5.23.
+Use the native CLIs. Check locally available flags and model IDs when a version changes or configuration fails.
 
 | Role | Native model selection |
 | --- | --- |
-| Codex implement or review | `-m gpt-6.2-sol -c 'model_reasoning_effort="high"'` |
-| AGY implement | `--model gemini-4-neon-high` |
+| Codex coordinator (deliver-loop.py) | `-m gpt-6.2-sol -c 'model_reasoning_effort="medium"'` |
+| Codex implement and test | `-m gpt-6.3-astra -c 'model_reasoning_effort="high"'` |
+| Codex independent review (AGY implementation only) | `-m gpt-6.2-sol -c 'model_reasoning_effort="high"'` |
+| AGY implement (explicit request only) | `--model gemini-4-neon-high` |
 | AGY review | `--model gemini-4-neon-xhigh` |
 
 AGY aliases above already select the effort. Supplying a conflicting `--effort` causes startup to fail.
 
-For persistent choices, use the user's existing shared configuration or `~/.config/deliver-tickets/roles.json` as the default. Keep the four values under `codex.implementation`, `codex.review`, `agy.implementation`, and `agy.review`. Each holds a `model` ID and an `effort`, which can be omitted for an AGY alias that already selects it. Store model settings only. State the actual model and effort once when assigning roles. Confirm availability when needed using local discovery, such as `agy models`, or the provider's model selector.
+Before dispatch, read the user's existing shared configuration or `~/.config/deliver-tickets/roles.json` for role overrides. Use the table above for missing roles. The coordinator is selected at launch. For manual delivery, start the host Codex session with the coordinator flags above. The Codex internal review follows the implementation brief and does not use the independent review role. Keep the four values under `codex.implementation`, `codex.review`, `agy.implementation`, and `agy.review`. Each holds a `model` ID and an `effort`, which can be omitted for an AGY alias that already selects it. Store model settings only. State the actual model and effort once when assigning roles. Confirm availability when needed using local discovery, such as `agy models`, or the provider's model selector.
 
 ## Implement
 
@@ -104,10 +106,16 @@ For overnight runs across 5-hour quota windows, run the host Codex coordinator u
 caffeinate -i python3 "$skill_dir/scripts/deliver-loop.py" \
   --wait 20m \
   --max-wait 6h \
+  --max-run 24h \
   --prompt 'Use $deliver-tickets to deliver TICKET-07 locally.'
 ```
 
-The wrapper requires a fresh `--run-dir` outside the repository (rejecting existing or in-repo directories before creating files), prints the run directory, state/log paths, and a copy-ready interactive `codex resume` command with the coordinator's model and effort on exit (also saved in `state.json`), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). `--max-wait` defines the wall-clock window from the first quota hit during which auto-resume is allowed for that run (preserved across `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Record the detached publisher `pid` in `pending_job.pid` (and `stop.json` `"pid"`), or rely on `codex-job.py`'s sibling `publisher.json` (verified against `result_path` and OS process start identity): if the publisher exits without writing `result.json`, `deliver-loop.py` stops immediately with `status="job_exited"` (exit `1`), reports whether the worker is still `running`, `exited`, or `unknown` in `state.json` and the failure reason, and refuses late results after a deadline. Exit codes: `0` done, `1` error, dead job, or missing stop signal, `2` human decision required, `3` auto-resume wall-clock window exhausted.
+- `--max-run` caps automatic launches and waits from startup. It never resets or kills an active turn.
+- `--max-wait` starts on a quota hit. Only a new successful `codex-job.py` result observed via `wait_job` clears this window. Use a unique result path per job. Dispatch, failure and repeated results do not renew it.
+- Preserve the provider's exact “Try again at …” text in a `quota_wait` summary. The supervisor reads local times such as “8:18 PM” or “Dec 29th, 2026 1:25 AM” and adds 60 seconds. Otherwise it uses `--wait`. If the planned retry reaches either deadline, the supervisor exits immediately with code 3.
+- Inspect `quota_windows`, `retry_at`, `budget_deadline` (effective deadline) and `run_deadline` in `state.json`.
+
+The wrapper requires a fresh `--run-dir` outside the repository (rejecting existing or in-repo directories before creating files), prints the run directory, state/log paths, and a copy-ready interactive `codex resume` command with the coordinator's model and effort on exit (also saved in `state.json`), keeps a single Codex coordinator `session_id` (stopping if `resume` returns a different ID), rejects flags incompatible with `codex exec resume` (`-C`, `-p`, `--approve-for-me`, `--color`, `--ephemeral`, `--oss`, `--local-provider`, `--last`, `--all`) at startup, translates `-s` and `--add-dir` for `resume`, and reads `<run-dir>/stop.json` (`done`, `human_decision`, `quota_wait`, or `wait_job`). Use `wait_job` only for detached jobs with a result publisher whose `result_path` matches the active `pending_job.result_path` recorded in `handoff.json`; phase 1 does not add an AGY result publisher. Record the detached publisher `pid` in `pending_job.pid` (and `stop.json` `"pid"`), or rely on `codex-job.py`'s sibling `publisher.json` (verified against `result_path` and OS process start identity): if the publisher exits without writing `result.json`, `deliver-loop.py` stops immediately with `status="job_exited"` (exit `1`), reports whether the worker is still `running`, `exited`, or `unknown` in `state.json` and the failure reason, and refuses late results after a deadline. Exit codes: `0` done, `1` error, dead job, or missing stop signal, `2` human decision required, `3` auto-resume wall-clock window exhausted.
 
 ## Context and usage
 

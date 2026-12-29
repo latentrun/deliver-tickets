@@ -150,22 +150,25 @@ flowchart TD
    caffeinate -i python3 "$skill_dir/scripts/deliver-loop.py" \
      --wait 20m \
      --max-wait 6h \
+     --max-run 24h \
      --prompt '使用 $deliver-tickets 仅交付 TICKET-07（本地验收边界）。'
    ```
    最小参数集合（已移除 `--coordinator` 与 `--resume-run`）：
    - `--repo <path>`：目标项目仓库路径，**默认当前工作目录**（始终经 `subprocess.run(..., cwd=repo)` 传入，不依赖 `exec resume` 缺失的 `-C`）。
    - `--prompt <text>` / `--prompt-file <path>`：二选一必填，支持命令行直接写短提示词或传入长提示词文件（均须非空，落盘至 `<run-dir>/prompt.txt`）。
    - `--run-dir <path>`：全新私有运行目录（默认自动创建 `~/.local/state/deliver-tickets/runs/<timestamp>-<pid>/` 并打印路径，权限 `0700`，**必须位于目标仓库及 Git 工作树之外**，否则创建前即报错拒绝；且**独占创建**，若目录已存在则在任何 `chmod`/写/删操作之前立即报错退出，绝不破坏上次运行现场；`state.json` 仅作只读现场记录）。
-   - `--wait <duration>`：限额探测间隔，默认 `20m`（支持 `s`/`m`/`h`）。
-   - `--max-wait <duration>`：**本次运行自首次限额起，允许自动续跑的墙钟窗口**，默认 `6h`（首次限额确立截止时间后沿用到本次运行结束；例如 00:00 首次限额、00:20 恢复并正常工作到 06:05 再次遇限额，将直接退出 `3`）。
+   - `--wait <duration>` 在未识别有效恢复时间时使用，默认 20 分钟。优先从协调器错误或工作进程的 `quota_wait.summary` 读取本地时间，按服务端给出的时间加 60 秒重试。
+   - `--max-wait <duration>` 默认 6 小时，每轮连续限额单独计算。
+   - `--max-run <duration>` 默认 24 小时，从启动开始限制自动等待和续跑，不强制终止正在执行的进程。
    - `--job-wait-timeout <duration>`：`wait_job` 本地等待结果文件的严格时限，默认 `2h`（到达或超过该时限即停机报 `1`，不再采信超时后才出现的结果文件）。
    - `--codex-bin <path>`：Codex 可执行文件路径，默认 `codex`（便于无副作用本地演练与测试）。
    - `-- <codex_flags>`：透传给 Codex 主控的模型与权限参数。**启动时即完成 `resume` 兼容性校验与映射（含紧凑短参数写法如 `-sworkspace-write`、`-C/tmp`、`-pwork`、`-oout.txt`）**：`-s`/`--sandbox` 映射为 `-c sandbox_mode="..."`，`--add-dir` 映射为 `-c sandbox_workspace_write.writable_roots=[...]`；对 `exec resume` 不支持或破坏续跑的参数（`-C`/`--cd`、`-p`/`--profile`、`--approve-for-me`、`--color`、`--ephemeral`、`--oss`、`--local-provider`、`--last`、`--all`）以及脚本自管参数（`--json`、`-o`、`--output-last-message`、`-h`/`--help`、`-V`/`--version`）**启动瞬间报错退出**，避免首轮正常、半夜首次 `resume` 才崩溃。
 
-2. **6 小时墙钟预算的双重门禁与连击数隔离**：
-   - **预算启动**：本轮运行首次触发明确限额时记录 `budget_deadline = time.time() + max_wait`（默认 `6h`）。
-   - **长等、短退避与 `wait_job` 统一受同一截止时间封顶**：只要 `budget_deadline` 已激活，无论是限额长等（`20m`）、瞬态短退避（`30s/60s/120s`）还是 `wait_job` 本地等待，均保留同一 `budget_deadline` 不清空，并过两道门禁：
-     1. **睡前门禁**：若 `time.time() + planned_sleep >= budget_deadline`，说明按计划等待后已触及或越过 6 小时上限，**不进入必然超时的睡眠，立即停机返回退出码 `3`**（提示“限额等待预算已耗尽”）；
+2. **连续限额和总运行时限**
+   - 启动时设置 `run_deadline`。每轮首次限额取 `budget_deadline = min(run_deadline, first_quota_at + max_wait)`。
+   - 仅当已核验的 `wait_job` 在期限内返回新路径的成功结果（`completed`、退出码 0、`turn.completed`）时，清空本轮限额起点，恢复总截止时间。每个后台任务使用独立结果路径。派工、失败、重复结果及临时错误均不刷新预算。
+   - 所有等待和续跑均检查当前生效的截止时间。
+     1. **睡前门禁**：若 `time.time() + planned_sleep >= budget_deadline`，说明按计划等待后已触及或越过当前上限，**不进入必然超时的睡眠，立即停机返回退出码 `3`**；
      2. **醒后/结果就绪启动前门禁**：睡眠或 `wait_job` 等待结束、**真正执行自动 `resume` 之前**，再读一次 `time.time()`；若 `time.time() >= budget_deadline`，**立即停机返回退出码 `3`**，绝不在原截止点之后额外拉起主控。
    - **连击数与预算解耦**：
      - 遇到明确限额或 `wait_job` 正常交接时：**清零 `consecutive_transient_errors`**，**保留 `budget_deadline` 不变**（防止被限额隔开的 4 次偶发 503 累加触发硬错，也防止 `wait_job` 延长预算）；
@@ -181,7 +184,7 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | `done` | `cli_ok == true` | `summary` | 正常结束并输出汇总（`!cli_ok` 报 `1`） | `0` |
 | `human_decision` | 任意（最高优先） | `summary` | 立刻停机等待人工拍板 | `2` |
-| `quota_wait` | `cli_ok == true` 且持有 `session_id` | `summary`（可选 `provider` / `handoff`） | 清零 503 连击数，按 6h 墙钟预算睡 20m 后 `resume` 原 `session_id` | 循环（超预算 `3`） |
+| `quota_wait` | `cli_ok == true` 且持有 `session_id` | `summary`（可选 `provider` / `handoff`） | 清零 503 连击数，按恢复时间或默认间隔等待 后 `resume` 原 `session_id` | 循环（超预算 `3`） |
 | `wait_job` | `cli_ok == true`、持有 `session_id`、且 `handoff.json` 登记了匹配的未完成 `pending_job` | `handoff`（绝对路径）、`result_path`（本轮专属绝对路径）、`summary` | 保留原 `session_id` 与已激活预算，宿主机本地轮询等待 `result_path` 出现后再 `resume` 原主控先读取原结果（校验失败/超时报 `1`，超预算报 `3`） | 循环（超时 `1` / 超预算 `3`） |
 
 **`wait_job` 的严格准入约束（解决 P2）**：
@@ -205,7 +208,7 @@ flowchart TD
 
 | 夜间真实场景 | 信号与状态 | 系统行为 | 预期结果 |
 | --- | --- | --- | --- |
-| **1. Codex 主控运行中撞 5h 限额** | `!cli_ok`，已持有 `session_id`，最终 `turn.failed` 为限额 | 清零 503 连击数，按 6h 墙钟预算睡 20m，醒后复查预算再 `resume` 原 ID | 限额解除后 20m 内自动恢复 |
+| **1. Codex 主控运行中撞 5h 限额** | `!cli_ok`，已持有 `session_id`，最终 `turn.failed` 为限额 | 清零 503 连击数，按恢复时间或默认间隔等待，醒后复查预算再 `resume` 原 ID | 限额解除后 20m 内自动恢复 |
 | **2. 首次启动即撞限额（无 `session_id`）** | `!cli_ok`，`thread.started` 未出现，`session_id` 为空 | 规则 5 前置检查拦截，立刻停机退出 `1` | 不白等 20m，不拼出非法 `resume` 命令 |
 | **3. 同轮中途 503，最终报会话失效** | `!cli_ok`，中途日志有 503，但最终 `turn.failed` 明确为会话不存在 | 规则 5 以最终失败原因判定 + 硬错优先，立刻停机退出 `1` | 不被中途 503 误导重试 |
 | **4. 临近 6h 截止点遇 503 或限额** | `budget_deadline` 剩余 10s，收到 503（退避 30s）或限额（睡 20m） | 睡前门禁发现 `now + planned_sleep >= deadline`，直接停机退出 `3` | 严守 6h 上限，绝不超时拉起主控 |
