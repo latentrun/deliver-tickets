@@ -656,6 +656,61 @@ class DeliverLoopTest(unittest.TestCase):
             {"events": events, "stop": {"outcome": "done", "summary": "done"}},
         )
 
+    def test_workspace_credits_retry_preserves_failed_job_and_session(self):
+        path = self.root / "implementation-job" / "result.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"status": "failed", "process_exit_code": 1,
+                                    "terminal_event": "turn.failed", "session_id": "worker"}))
+        handoff = self.write_handoff("ticket06", result_path=path)
+        _, done = self.quota_steps()
+        job = {"events": done["events"], "stop": {
+            "outcome": "wait_job", "summary": "implementation", "handoff": str(handoff),
+            "result_path": str(path),
+        }}
+        message = "Your workspace is out of credits. Add credits to continue."
+        failure = {"exit_code": 1, "stderr": "WARN codex_mcp_startup: authentication required",
+                   "events": [done["events"][0], {"type": "turn.started"},
+                              {"type": "error", "message": message},
+                              {"type": "turn.failed", "error": {"message": message}}]}
+        result, calls, clock, folder = self.run_with_script([job, failure, done])
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(sum(clock.sleeps), 1200)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("sid", calls[2]["command"])
+        self.assertIn(str(path), calls[2]["prompt"])
+        self.assertEqual(json.loads((folder / "state.json").read_text())["quota_windows"], 1)
+
+    def test_workspace_credits_share_budget_with_worker_quota(self):
+        message = "Your workspace is out of credits. Add credits to continue."
+        quota, _ = self.quota_steps(message)
+        failure = {"exit_code": 1, "events": [{"type": "turn.failed", "error": {
+            "code": "insufficient_quota", "message": message,
+        }}]}
+        result, calls, clock, folder = self.run_with_script([quota, failure], wait=10, max_wait=20)
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertIn("credits", result["reason"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sum(clock.sleeps), 10)
+        state = json.loads((folder / "state.json").read_text())
+        self.assertEqual(state["quota_windows"], 1)
+        self.assertEqual(state["quota_kind"], "workspace_credits")
+
+    def test_workspace_credits_without_session_and_unrelated_credits_do_not_retry(self):
+        for message, expected in [
+            ("Your workspace is out of credits. Add credits to continue.", "credits"),
+            ("Balance of credits unavailable", "unknown"),
+            ("authentication_failed: Your workspace is out of credits.", "hard"),
+        ]:
+            with self.subTest(message=message):
+                events = [{"type": "turn.failed", "error": {"message": message}}]
+                if expected != "credits":
+                    events.insert(0, {"type": "thread.started", "thread_id": "sid"})
+                result, _, clock, _ = self.run_with_script([{"exit_code": 1, "events": events}])
+                self.assertEqual(result["exit_code"], 1)
+                self.assertEqual(clock.sleeps, [])
+                self.assertIn(expected, result["reason"])
+                self.assertIn("001-events.jsonl", result["reason"])
+
     def test_quota_reset_times(self):
         for hint, expected in [
             ("8:18 PM", 3 * 3600 + 35 * 60),

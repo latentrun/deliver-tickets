@@ -217,7 +217,8 @@ def build_initial_prompt(base_prompt, stop_path):
         '   "summary": "one short sentence"}\n'
         "- Use 'done' only when all authorized tickets are complete and verified.\n"
         "- Use 'human_decision' for 2-round unresolved blockers, spec changes, or missing authorization.\n"
-        "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json. Include the exact provider 'Try again at ...' time in summary when available.\n"
+        "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json. Include the exact provider 'Try again at ...' time in summary when available."
+        " For 'Your workspace is out of credits', use quota_wait and preserve that phrase in summary.\n"
         "- Use 'wait_job' ONLY when a detached job with a result publisher is still running AND its "
         "exclusive result_path is recorded under handoff.json's pending_job "
         '({"status": "running", "result_path": "...", "pid": 12345}).\n'
@@ -339,6 +340,8 @@ def classify_failure(diag_text):
     for pattern in HARD_ERROR_PATTERNS:
         if pattern in lowered:
             return "hard"
+    if "workspace is out of credits" in lowered:
+        return "workspace_credits"
     for pattern in QUOTA_PATTERNS:
         if pattern in lowered:
             return "quota"
@@ -777,6 +780,7 @@ def run_loop(
     run_deadline = now_fn() + max_run_seconds
     budget_deadline = run_deadline
     quota_windows = 0
+    quota_kind = None
     completed_paths = set()
     retry_at = None
     consecutive_transient = 0
@@ -808,6 +812,7 @@ def run_loop(
                 "first_quota_at": first_quota_at,
                 "run_deadline": run_deadline,
                 "quota_windows": quota_windows,
+                "quota_kind": quota_kind,
                 "retry_at": retry_at,
                 "budget_deadline": budget_deadline,
                 "consecutive_transient": consecutive_transient,
@@ -863,10 +868,16 @@ def run_loop(
     def exhausted():
         reason = ("已达到或下一次重试将超过总运行时限。" if budget_deadline == run_deadline
                   else "已达到或下一次重试将超过连续限额等待时限。")
+        if quota_kind == "workspace_credits":
+            reason += " 工作区余额不足（workspace is out of credits），请确认额度已恢复后再续跑。"
         return finish(3, "budget_exhausted", reason)
 
-    def wait_for_quota(message, provider):
+    def wait_for_quota(message, provider, kind):
         nonlocal first_quota_at, budget_deadline, quota_windows, retry_at, consecutive_transient
+        nonlocal quota_kind
+        quota_kind = kind
+        if quota_kind == "workspace_credits":
+            log(f"{provider}: workspace is out of credits. Credits may need to be added before retry succeeds.")
         consecutive_transient = 0
         now = now_fn()
         if first_quota_at is None:
@@ -1099,13 +1110,16 @@ def run_loop(
                         return exhausted()
                     completed_paths.add(job_key)
                     first_quota_at = None
+                    quota_kind = None
                     budget_deadline = run_deadline
                 pending_result_path = target_file
                 next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
 
             if stop["outcome"] == "quota_wait":
-                if not wait_for_quota(stop["summary"], stop.get("provider") or "worker"):
+                kind = classify_failure(stop["summary"])
+                if not wait_for_quota(stop["summary"], stop.get("provider") or "worker",
+                                      "workspace_credits" if kind == "workspace_credits" else "quota"):
                     return exhausted()
                 next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
                 continue
@@ -1116,19 +1130,19 @@ def run_loop(
             return finish(1, "missing_stop", f"{detail}. See {summary_path}")
 
         # Rule 5: abnormal CLI exit (!cli_ok).
+        diag_text = select_failure_diagnostics(parsed, stderr_path)
+        category = classify_failure(diag_text)
+        diagnostic_path = events_path if parsed["failure_diag"] else stderr_path
         if not session_id:
             return finish(
                 1,
                 "failed",
                 f"Coordinator failed before establishing a session_id "
-                f"(exit={proc_rc}, terminal={parsed['terminal_event']}). See {stderr_path}",
+                f"({category}, exit={proc_rc}, terminal={parsed['terminal_event']}). See {diagnostic_path}",
             )
 
-        diag_text = select_failure_diagnostics(parsed, stderr_path)
-        category = classify_failure(diag_text)
-
-        if category == "quota":
-            if not wait_for_quota(diag_text, "coordinator"):
+        if category in ("quota", "workspace_credits"):
+            if not wait_for_quota(diag_text, "coordinator", category):
                 return exhausted()
             next_prompt = build_resume_prompt(stop_path, result_path=pending_result_path)
             continue
@@ -1140,7 +1154,7 @@ def run_loop(
                     1,
                     "failed",
                     f"Transient error persisted for {consecutive_transient} consecutive attempts. "
-                    f"See {stderr_path}",
+                    f"See {diagnostic_path}",
                 )
             delay = TRANSIENT_BACKOFFS[consecutive_transient - 1]
             persist("waiting_transient", reason=diag_text[:240])
@@ -1160,7 +1174,7 @@ def run_loop(
             1,
             "failed",
             f"Unrecoverable coordinator failure ({category}, exit={proc_rc}, "
-            f"terminal={parsed['terminal_event']}). See {stderr_path}",
+            f"terminal={parsed['terminal_event']}). See {diagnostic_path}",
         )
     except KeyboardInterrupt:
         return finish(130, "interrupted", "Interrupted by signal.")
