@@ -203,6 +203,15 @@ def prepare_codex_flags(raw_flags):
     return exec_flags, resume_flags, model_flags
 
 
+DECISION_RULE = (
+    "- Use 'human_decision' for missing authorization, required spec or acceptance criteria changes, "
+    "or two consecutive failed repairs targeting the same root cause. "
+    "Track attempts and verification evidence per cause in handoff.json. "
+    "Once the original fix is verified, continue with newly discovered independent in-scope blockers "
+    "starting at zero failed repairs each.\n"
+)
+
+
 def build_initial_prompt(base_prompt, stop_path):
     contract = (
         "\n\n---\n"
@@ -216,7 +225,7 @@ def build_initial_prompt(base_prompt, stop_path):
         '   "pid": 12345 (optional detached publisher PID for wait_job liveness monitoring),\n'
         '   "summary": "one short sentence"}\n'
         "- Use 'done' only when all authorized tickets are complete and verified.\n"
-        "- Use 'human_decision' for 2-round unresolved blockers, spec changes, or missing authorization.\n"
+        f"{DECISION_RULE}"
         "- Use 'quota_wait' when a worker or provider hits a quota limit after saving handoff.json. Include the exact provider 'Try again at ...' time in summary when available."
         " For 'Your workspace is out of credits', use quota_wait and preserve that phrase in summary.\n"
         "- Use 'wait_job' ONLY when a detached job with a result publisher is still running AND its "
@@ -235,11 +244,13 @@ def build_resume_prompt(stop_path, *, result_path=None):
             f"The background job result is now ready at {result_path}. "
             "Read that saved result first and check handoff.json; do not launch a duplicate job. "
             f"Before stopping intentionally, atomically write the updated status to {stop_path}.\n"
+            f"{DECISION_RULE}"
         )
     return (
         "The quota/retry wait window has elapsed. Check the current worktree and handoff.json, "
         "continue from where you stopped without redoing completed work, and atomically write "
         f"the updated status to {stop_path} before stopping intentionally.\n"
+        f"{DECISION_RULE}"
     )
 
 
