@@ -37,6 +37,17 @@ class FakeClock:
 
 
 class DeliverLoopTest(unittest.TestCase):
+    def test_decision_rule_is_shared_by_launch_and_both_resume_paths(self):
+        stop = Path("stop.json")
+        prompts = [
+            LOOP.build_initial_prompt("Deliver TICKET-1", stop),
+            LOOP.build_resume_prompt(stop),
+            LOOP.build_resume_prompt(stop, result_path=Path("result.json")),
+        ]
+        for prompt in prompts:
+            self.assertEqual(prompt.count(LOOP.DECISION_RULE), 1)
+
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -35,6 +35,14 @@ When the reviewer lacks access to the external ticket, save its source URL, appr
 
 Check that the next ticket's actual baseline contains each dependency's accepted commit or verified integrated equivalent. For a squash or rebase, use the integrated commit after verifying that it carries the accepted change. Keep the accepted and integrated SHAs, check results, gaps, and follow-ups in the authorized tracker or a local delivery record outside the task worktree. Start the next ticket with its own handoff and read the integrated code and contracts from Git. If the next ticket needs a specific local artifact, retain it and record its SHA and accessible path before removing the old worktree. Pause the dependent check if that artifact is missing.
 
+## Repair history
+
+For each blocking cause, keep its failure mechanism, reproducer, targeted repair SHAs, verification results and consecutive failure count in `handoff.json` or linked evidence. On resume, restore this history from the available evidence. Count a repair once when a targeted change is verified to leave that cause unresolved. Initial discovery, repeated checks of the same candidate, and repairs aimed elsewhere neither increment nor reset its count.
+
+Compare the failing paths and rerun the original reproducer on the current candidate. A shared feature or acceptance criterion alone does not establish a common cause. A different symptom or finding title alone does not establish a new cause. If unclear, request a focused check before classifying. At two consecutive failed repairs for one cause, pause and report both attempts even if another defect also surfaced.
+
+For example, if draft recovery now passes but a lookup missing the ledger key restores another ledger's draft, close the verified recovery issue and start the independent isolation defect at zero within the approved scope. Keep both regression checks for acceptance.
+
 ## Review preflight
 
 Use the task worktree recorded at setup as the expected path. Compare it with the worktree containing the handoff file and the worktree declared in the record. Compare the expected candidate SHA with `candidate_sha` and the task worktree's actual HEAD. Resolve these values with the existing Git commands before launching review. Stop on a mismatch. A separately authorized review worktree can read the original handoff by absolute path after its own HEAD is checked against the candidate.
